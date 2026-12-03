@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import uuid
 from contextlib import closing
@@ -14,7 +16,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.config import sanitize_domain, validate_http_url
+from app.config import (
+    DEFAULT_DOM_WAIT_MS,
+    DEFAULT_NAVIGATION_TIMEOUT_MS,
+    DEFAULT_PAGE_INIT_WAIT_MS,
+    normalize_http_url,
+    sanitize_domain,
+    validate_http_url,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_MONITOR_STORAGE_DIR = BACKEND_DIR / "storage" / "change_monitor"
@@ -23,6 +32,17 @@ DEFAULT_MONITOR_DB_PATH = DEFAULT_MONITOR_STORAGE_DIR / "monitor.db"
 IntervalPreset = Literal["15m", "1h", "1d", "custom"]
 CheckStatus = Literal["baseline_saved", "unchanged", "changed", "failed", "blocked"]
 Tier1Decision = Literal["baseline", "no_change", "dom_only", "visual_only", "both"]
+SiteStatus = Literal["registered", "discovering", "completed", "failed"]
+PageDiscoveryStatus = Literal["discovered", "failed"]
+EventSeverity = Literal["minor", "moderate", "major", "critical"]
+EventStatus = Literal["new", "acknowledged", "resolved", "ignored"]
+EvidenceStatus = Literal["ready", "partial_missing_before", "failed"]
+EventEvidenceStatus = Literal["none", "pending", "ready", "partial_missing_before", "failed"]
+CaptureMode = Literal["full_page", "viewport"]
+
+
+class DuplicateSiteError(ValueError):
+    """Raised when attempting to register a website whose normalized base URL already exists."""
 ChangeType = Literal[
     "item_added",
     "item_deleted",
@@ -91,14 +111,21 @@ class MonitorSettings(BaseModel):
     )
     default_viewport_width: int = Field(default=1440, ge=320, le=3840)
     default_viewport_height: int = Field(default=900, ge=240, le=2160)
-    default_timeout_ms: int = Field(default=30000, ge=1000, le=120000)
+    default_timeout_ms: int = Field(default=DEFAULT_NAVIGATION_TIMEOUT_MS, ge=1000, le=120000)
+    default_dom_wait_ms: int = Field(default=DEFAULT_DOM_WAIT_MS, ge=500, le=30000)
+    default_page_init_wait_ms: int = Field(default=DEFAULT_PAGE_INIT_WAIT_MS, ge=0, le=15000)
     default_wait_after_load_ms: int = Field(default=1500, ge=0, le=30000)
+    discovery_max_attempts: int = Field(default=2, ge=1, le=2)
     max_concurrent_checks: int = Field(default=2, ge=1, le=10)
     phash_threshold: int = Field(default=2, ge=0, le=64)
     ssim_threshold: float = Field(default=0.992, ge=0.0, le=1.0)
     min_region_area: int = Field(default=120, ge=1)
     max_ocr_regions: int = Field(default=8, ge=0, le=50)
     noise_confirm_delay_ms: int = Field(default=1200, ge=0, le=15000)
+    layout_position_threshold_px: int = Field(default=12, ge=0, le=500)
+    layout_size_threshold_px: int = Field(default=12, ge=0, le=500)
+    layout_major_shift_ratio: float = Field(default=0.35, ge=0.05, le=1.0)
+    severity_rules: dict[str, EventSeverity] = Field(default_factory=dict)
 
 
 class MonitorTargetConfig(BaseModel):
@@ -244,6 +271,227 @@ class MonitorCheckRecord(BaseModel):
     error_details: str | None = None
 
 
+class SiteRegisterRequest(BaseModel):
+    """Request payload to register a website for automatic page discovery."""
+
+    url: str
+    name: str | None = None
+    max_pages: int = Field(default=25, ge=1, le=200)
+    monitor_interval_seconds: int = Field(default=40, ge=1)
+    allow_private_urls: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_base_url_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "url" not in data and "base_url" in data:
+            return {**data, "url": data["base_url"]}
+        return data
+
+    @field_validator("url")
+    @classmethod
+    def _clean_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Website URL cannot be empty.")
+        return cleaned
+
+
+class RegisteredSite(BaseModel):
+    """Persisted registered website and its discovery summary."""
+
+    site_id: str
+    name: str
+    base_url: str
+    domain: str
+    status: SiteStatus
+    max_pages: int
+    monitor_interval_seconds: int
+    allow_private_urls: bool | None = None
+    pages_discovered: int = 0
+    pages_failed: int = 0
+    pages_monitored: int = 0
+    discovery_started_at: str | None = None
+    discovery_completed_at: str | None = None
+    discovery_error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class DiscoveredPageRecord(BaseModel):
+    """Persisted discovered internal page linked to a registered website and monitor target."""
+
+    page_id: str
+    site_id: str
+    url: str
+    title: str
+    crawl_depth: int
+    discovery_status: PageDiscoveryStatus
+    http_status: int | None = None
+    error_details: str | None = None
+    monitor_target_id: str | None = None
+    discovered_at: str
+    updated_at: str
+
+
+class SiteDiscoveryRequest(BaseModel):
+    """Optional parameters when starting automatic website discovery."""
+
+    max_pages: int | None = Field(default=None, ge=1, le=200)
+    monitor_interval_seconds: int | None = Field(default=None, ge=1)
+    register_for_monitoring: bool = True
+    background: bool = False
+
+
+class SiteDiscoveryStatus(BaseModel):
+    """Discovery status summary for a registered website."""
+
+    site_id: str
+    status: SiteStatus
+    pages_discovered: int
+    pages_failed: int
+    pages_monitored: int
+    max_pages: int
+    monitor_interval_seconds: int
+    discovery_started_at: str | None = None
+    discovery_completed_at: str | None = None
+    error_details: str | None = None
+
+
+class PageSnapshotSummary(BaseModel):
+    """Metadata and Merkle root summary for a stored Phase 3 DOM snapshot."""
+
+    snapshot_id: str
+    site_id: str | None = None
+    page_id: str
+    target_id: str
+    version_number: int
+    url: str
+    final_url: str
+    page_title: str
+    captured_at: str
+    viewport: dict[str, int] = Field(default_factory=dict)
+    page_hash: str
+    dom_content_hash: str
+    dom_structure_hash: str
+    normalized_dom_path: str
+    screenshot_path: str | None = None
+    component_count: int = 0
+    entity_counts: dict[str, int] = Field(default_factory=dict)
+    layout_count: int = 0
+    is_baseline: bool = False
+
+
+class PageSnapshotRecord(PageSnapshotSummary):
+    """Full Phase 3 snapshot including components, structured entities, layout, and Merkle hashes."""
+
+    section_hashes: dict[str, str] = Field(default_factory=dict)
+    element_hashes: list[dict[str, str]] = Field(default_factory=list)
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    entities: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    layout: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ChangeEventRecord(BaseModel):
+    """Structured change event persisted in SQLite with snapshot references."""
+
+    event_id: str
+    site_id: str | None = None
+    page_id: str
+    target_id: str
+    previous_snapshot_id: str
+    current_snapshot_id: str
+    change_category: str
+    severity: EventSeverity
+    classification_reason: str
+    changed_component: str
+    changed_entities: list[dict[str, Any]] = Field(default_factory=list)
+    before_values: dict[str, Any] = Field(default_factory=dict)
+    after_values: dict[str, Any] = Field(default_factory=dict)
+    detected_at: str
+    status: EventStatus = "new"
+    evidence_status: EventEvidenceStatus = "none"
+    evidence_id: str | None = None
+    updated_at: str
+
+
+class ChangeEvidenceRecord(BaseModel):
+    """Persisted visual evidence metadata and screenshot paths for a confirmed change event."""
+
+    evidence_id: str
+    event_id: str
+    site_id: str | None = None
+    page_id: str
+    target_id: str
+    previous_snapshot_id: str
+    current_snapshot_id: str
+    before_screenshot_path: str | None = None
+    after_screenshot_path: str | None = None
+    diff_screenshot_path: str | None = None
+    capture_mode: CaptureMode = "full_page"
+    viewport_width: int = 1440
+    viewport_height: int = 900
+    page_url: str
+    final_url: str
+    difference_percentage: float | None = None
+    changed_regions: list[ChangedRegion] = Field(default_factory=list)
+    difference_summary: dict[str, Any] = Field(default_factory=dict)
+    captured_at: str
+    evidence_status: EvidenceStatus
+    error_details: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class EventStatusUpdateRequest(BaseModel):
+    """Request payload to update a change event's workflow status."""
+
+    status: EventStatus
+
+
+class PageOverviewRecord(BaseModel):
+    """Joined discovered page, monitoring status, snapshot summary, and event counts."""
+
+    page_id: str
+    site_id: str
+    site_name: str
+    site_base_url: str
+    url: str
+    title: str
+    crawl_depth: int
+    discovery_status: PageDiscoveryStatus
+    http_status: int | None = None
+    error_details: str | None = None
+    monitor_target_id: str | None = None
+    monitoring_enabled: bool = False
+    interval_seconds: int | None = None
+    last_checked_at: str | None = None
+    next_run_at: str | None = None
+    last_check_status: CheckStatus | None = None
+    last_check_error: str | None = None
+    latest_page_hash: str | None = None
+    snapshot_count: int = 0
+    event_count: int = 0
+    last_event_at: str | None = None
+    discovered_at: str
+
+
+class DashboardSummary(BaseModel):
+    """Aggregated Phase 6 monitoring dashboard overview statistics."""
+
+    total_sites: int = 0
+    discovering_sites: int = 0
+    total_discovered_pages: int = 0
+    total_failed_pages: int = 0
+    total_targets: int = 0
+    active_targets: int = 0
+    total_events: int = 0
+    events_by_severity: dict[str, int] = Field(default_factory=dict)
+    events_by_status: dict[str, int] = Field(default_factory=dict)
+    recent_checks: list[MonitorCheckRecord] = Field(default_factory=list)
+    recent_events: list[ChangeEventRecord] = Field(default_factory=list)
+    recent_errors: list[MonitorCheckRecord] = Field(default_factory=list)
+
+
 CREATE_MONITOR_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS monitor_targets (
     target_id TEXT PRIMARY KEY,
@@ -323,6 +571,148 @@ CREATE INDEX IF NOT EXISTS idx_monitor_versions_target
     ON monitor_versions(target_id, version_number DESC);
 CREATE INDEX IF NOT EXISTS idx_monitor_checks_target
     ON monitor_checks(target_id, checked_at DESC);
+
+CREATE TABLE IF NOT EXISTS registered_sites (
+    site_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL UNIQUE,
+    domain TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'registered',
+    max_pages INTEGER NOT NULL DEFAULT 25,
+    monitor_interval_seconds INTEGER NOT NULL DEFAULT 40,
+    allow_private_urls INTEGER,
+    discovery_started_at TEXT,
+    discovery_completed_at TEXT,
+    discovery_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS discovered_pages (
+    page_id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    crawl_depth INTEGER NOT NULL DEFAULT 0,
+    discovery_status TEXT NOT NULL DEFAULT 'discovered',
+    http_status INTEGER,
+    error_details TEXT,
+    monitor_target_id TEXT,
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(site_id, url),
+    FOREIGN KEY(site_id) REFERENCES registered_sites(site_id) ON DELETE CASCADE,
+    FOREIGN KEY(monitor_target_id) REFERENCES monitor_targets(target_id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovered_pages_site
+    ON discovered_pages(site_id, crawl_depth ASC, discovered_at ASC);
+
+CREATE TABLE IF NOT EXISTS page_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    site_id TEXT,
+    page_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    page_title TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    viewport_width INTEGER NOT NULL,
+    viewport_height INTEGER NOT NULL,
+    page_hash TEXT NOT NULL,
+    dom_content_hash TEXT NOT NULL,
+    dom_structure_hash TEXT NOT NULL,
+    section_hashes_json TEXT NOT NULL,
+    element_hashes_json TEXT NOT NULL,
+    components_json TEXT NOT NULL,
+    entities_json TEXT NOT NULL,
+    layout_json TEXT NOT NULL,
+    normalized_dom_path TEXT NOT NULL,
+    screenshot_path TEXT,
+    is_baseline INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(target_id, version_number),
+    FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_page_snapshots_page
+    ON page_snapshots(page_id, version_number DESC);
+CREATE INDEX IF NOT EXISTS idx_page_snapshots_target
+    ON page_snapshots(target_id, version_number DESC);
+CREATE INDEX IF NOT EXISTS idx_page_snapshots_site
+    ON page_snapshots(site_id, captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS change_events (
+    event_id TEXT PRIMARY KEY,
+    site_id TEXT,
+    page_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    previous_snapshot_id TEXT NOT NULL,
+    current_snapshot_id TEXT NOT NULL,
+    change_category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    classification_reason TEXT NOT NULL,
+    changed_component TEXT NOT NULL,
+    changed_entities_json TEXT NOT NULL,
+    before_values_json TEXT NOT NULL,
+    after_values_json TEXT NOT NULL,
+    event_fingerprint TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    evidence_status TEXT NOT NULL DEFAULT 'none',
+    evidence_id TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(target_id, previous_snapshot_id, current_snapshot_id),
+    FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE,
+    FOREIGN KEY(previous_snapshot_id) REFERENCES page_snapshots(snapshot_id) ON DELETE CASCADE,
+    FOREIGN KEY(current_snapshot_id) REFERENCES page_snapshots(snapshot_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_change_events_site
+    ON change_events(site_id, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_events_page
+    ON change_events(page_id, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_events_target
+    ON change_events(target_id, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_events_severity_status
+    ON change_events(severity, status, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS change_evidence (
+    evidence_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    site_id TEXT,
+    page_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    previous_snapshot_id TEXT NOT NULL,
+    current_snapshot_id TEXT NOT NULL,
+    before_screenshot_path TEXT,
+    after_screenshot_path TEXT,
+    diff_screenshot_path TEXT,
+    capture_mode TEXT NOT NULL DEFAULT 'full_page',
+    viewport_width INTEGER NOT NULL DEFAULT 1440,
+    viewport_height INTEGER NOT NULL DEFAULT 900,
+    page_url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    difference_percentage REAL,
+    changed_regions_json TEXT NOT NULL,
+    difference_summary_json TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    evidence_status TEXT NOT NULL,
+    error_details TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(event_id) REFERENCES change_events(event_id) ON DELETE CASCADE,
+    FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE,
+    FOREIGN KEY(previous_snapshot_id) REFERENCES page_snapshots(snapshot_id) ON DELETE CASCADE,
+    FOREIGN KEY(current_snapshot_id) REFERENCES page_snapshots(snapshot_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_change_evidence_event
+    ON change_evidence(event_id);
+CREATE INDEX IF NOT EXISTS idx_change_evidence_target
+    ON change_evidence(target_id, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_evidence_page
+    ON change_evidence(page_id, captured_at DESC);
 """
 
 
@@ -350,11 +740,19 @@ class MonitorStorage:
         return conn
 
     def init_db(self) -> None:
-        """Create isolated monitoring tables and enable WAL mode."""
+        """Create isolated monitoring tables, apply safe migrations, and enable WAL mode."""
         self.settings.storage_dir.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(CREATE_MONITOR_TABLES_SQL)
+            snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(page_snapshots)").fetchall()}
+            if "screenshot_path" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN screenshot_path TEXT;")
+            event_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_events)").fetchall()}
+            if "evidence_status" not in event_cols:
+                conn.execute("ALTER TABLE change_events ADD COLUMN evidence_status TEXT NOT NULL DEFAULT 'none';")
+            if "evidence_id" not in event_cols:
+                conn.execute("ALTER TABLE change_events ADD COLUMN evidence_id TEXT;")
 
     def _to_portable_path(self, path: Path) -> str:
         try:
@@ -814,3 +1212,1400 @@ class MonitorStorage:
                 (target_id, limit),
             ).fetchall()
         return [self._row_to_check(row) for row in rows]
+
+    def get_target_by_url(self, url: str) -> MonitorTarget | None:
+        """Find an existing monitoring target matching an exact or normalized URL."""
+        self.init_db()
+        normalized = normalize_http_url(url)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM monitor_targets WHERE url = ? LIMIT 1",
+                (normalized or url,),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_target(row)
+            if normalized:
+                for candidate in conn.execute("SELECT * FROM monitor_targets").fetchall():
+                    if normalize_http_url(candidate["url"]) == normalized:
+                        return self._row_to_target(candidate)
+        return None
+
+    def _get_site_counts(self, conn: sqlite3.Connection, site_id: str) -> tuple[int, int, int]:
+        row = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN discovery_status = 'discovered' THEN 1 ELSE 0 END) AS discovered_count,
+                SUM(CASE WHEN discovery_status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                SUM(CASE WHEN monitor_target_id IS NOT NULL THEN 1 ELSE 0 END) AS monitored_count
+            FROM discovered_pages
+            WHERE site_id = ?
+            """,
+            (site_id,),
+        ).fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (
+            int(row["discovered_count"] or 0),
+            int(row["failed_count"] or 0),
+            int(row["monitored_count"] or 0),
+        )
+
+    def _row_to_site(
+        self,
+        row: sqlite3.Row,
+        counts: tuple[int, int, int] = (0, 0, 0),
+    ) -> RegisteredSite:
+        allow_priv = row["allow_private_urls"]
+        return RegisteredSite(
+            site_id=row["site_id"],
+            name=row["name"],
+            base_url=row["base_url"],
+            domain=row["domain"],
+            status=row["status"],
+            max_pages=int(row["max_pages"]),
+            monitor_interval_seconds=int(row["monitor_interval_seconds"]),
+            allow_private_urls=None if allow_priv is None else bool(allow_priv),
+            pages_discovered=counts[0],
+            pages_failed=counts[1],
+            pages_monitored=counts[2],
+            discovery_started_at=row["discovery_started_at"],
+            discovery_completed_at=row["discovery_completed_at"],
+            discovery_error=row["discovery_error"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_discovered_page(self, row: sqlite3.Row) -> DiscoveredPageRecord:
+        return DiscoveredPageRecord(
+            page_id=row["page_id"],
+            site_id=row["site_id"],
+            url=row["url"],
+            title=row["title"],
+            crawl_depth=int(row["crawl_depth"]),
+            discovery_status=row["discovery_status"],
+            http_status=row["http_status"],
+            error_details=row["error_details"],
+            monitor_target_id=row["monitor_target_id"],
+            discovered_at=row["discovered_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def register_site(self, request: SiteRegisterRequest) -> RegisteredSite:
+        """Register a new website for discovery, rejecting duplicate normalized base URLs."""
+        self.init_db()
+        allow_private = (
+            self.settings.allow_private_urls
+            if request.allow_private_urls is None
+            else request.allow_private_urls
+        )
+        validated_url = validate_http_url(request.url, allow_private=allow_private)
+        base_url = normalize_http_url(validated_url)
+        if not base_url:
+            raise ValueError(f"Invalid HTTP/HTTPS URL '{request.url}'.")
+
+        domain = sanitize_domain(base_url)
+        name = (request.name or domain).strip() or domain
+        now = utc_now_iso()
+        site_id = str(uuid.uuid4())
+        allow_priv_db = None if request.allow_private_urls is None else int(request.allow_private_urls)
+
+        try:
+            with closing(self._connect()) as conn, conn:
+                existing = conn.execute(
+                    "SELECT site_id FROM registered_sites WHERE base_url = ?",
+                    (base_url,),
+                ).fetchone()
+                if existing is not None:
+                    raise DuplicateSiteError(f"Website '{base_url}' is already registered.")
+                conn.execute(
+                    """
+                    INSERT INTO registered_sites (
+                        site_id, name, base_url, domain, status,
+                        max_pages, monitor_interval_seconds, allow_private_urls,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        site_id,
+                        name,
+                        base_url,
+                        domain,
+                        request.max_pages,
+                        request.monitor_interval_seconds,
+                        allow_priv_db,
+                        now,
+                        now,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateSiteError(f"Website '{base_url}' is already registered.") from exc
+
+        stored = self.get_site(site_id)
+        assert stored is not None
+        return stored
+
+    def get_site(self, site_id: str) -> RegisteredSite | None:
+        """Fetch a registered website and its page counts by ID."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM registered_sites WHERE site_id = ?",
+                (site_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            counts = self._get_site_counts(conn, site_id)
+        return self._row_to_site(row, counts)
+
+    def list_sites(self) -> list[RegisteredSite]:
+        """List all registered websites ordered newest first."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM registered_sites ORDER BY created_at DESC"
+            ).fetchall()
+            return [self._row_to_site(row, self._get_site_counts(conn, row["site_id"])) for row in rows]
+
+    def update_site_discovery_state(
+        self,
+        site_id: str,
+        *,
+        status: SiteStatus,
+        max_pages: int | None = None,
+        monitor_interval_seconds: int | None = None,
+        discovery_started_at: str | None = None,
+        discovery_completed_at: str | None = None,
+        discovery_error: str | None = None,
+    ) -> None:
+        """Update discovery status and timestamps on a registered site."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE registered_sites
+                SET status = ?,
+                    max_pages = COALESCE(?, max_pages),
+                    monitor_interval_seconds = COALESCE(?, monitor_interval_seconds),
+                    discovery_started_at = COALESCE(?, discovery_started_at),
+                    discovery_completed_at = ?,
+                    discovery_error = ?,
+                    updated_at = ?
+                WHERE site_id = ?
+                """,
+                (
+                    status,
+                    max_pages,
+                    monitor_interval_seconds,
+                    discovery_started_at,
+                    discovery_completed_at,
+                    discovery_error,
+                    utc_now_iso(),
+                    site_id,
+                ),
+            )
+
+    def upsert_discovered_page(
+        self,
+        *,
+        site_id: str,
+        url: str,
+        title: str,
+        crawl_depth: int,
+        discovery_status: PageDiscoveryStatus,
+        http_status: int | None = None,
+        error_details: str | None = None,
+        monitor_target_id: str | None = None,
+    ) -> DiscoveredPageRecord:
+        """Insert or update a normalized discovered page for a site without creating duplicates."""
+        self.init_db()
+        normalized_url = normalize_http_url(url) or url.strip()
+        now = utc_now_iso()
+        clean_title = (title or "").strip()
+
+        with closing(self._connect()) as conn, conn:
+            existing = conn.execute(
+                "SELECT * FROM discovered_pages WHERE site_id = ? AND url = ?",
+                (site_id, normalized_url),
+            ).fetchone()
+            if existing is None:
+                page_id = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO discovered_pages (
+                        page_id, site_id, url, title, crawl_depth,
+                        discovery_status, http_status, error_details,
+                        monitor_target_id, discovered_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        page_id,
+                        site_id,
+                        normalized_url,
+                        clean_title,
+                        crawl_depth,
+                        discovery_status,
+                        http_status,
+                        error_details,
+                        monitor_target_id,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                page_id = existing["page_id"]
+                conn.execute(
+                    """
+                    UPDATE discovered_pages
+                    SET title = ?,
+                        crawl_depth = MIN(crawl_depth, ?),
+                        discovery_status = ?,
+                        http_status = ?,
+                        error_details = ?,
+                        monitor_target_id = COALESCE(?, monitor_target_id),
+                        updated_at = ?
+                    WHERE page_id = ?
+                    """,
+                    (
+                        clean_title or existing["title"],
+                        crawl_depth,
+                        discovery_status,
+                        http_status,
+                        error_details,
+                        monitor_target_id,
+                        now,
+                        page_id,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM discovered_pages WHERE page_id = ?",
+                (page_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_discovered_page(row)
+
+    def list_discovered_pages(self, site_id: str) -> list[DiscoveredPageRecord]:
+        """List discovered pages for a website ordered by crawl depth and discovery time."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM discovered_pages
+                WHERE site_id = ?
+                ORDER BY crawl_depth ASC, discovered_at ASC
+                """,
+                (site_id,),
+            ).fetchall()
+        return [self._row_to_discovered_page(row) for row in rows]
+
+    def get_site_discovery_status(self, site_id: str) -> SiteDiscoveryStatus | None:
+        """Return discovery status and page counts for a registered website."""
+        site = self.get_site(site_id)
+        if site is None:
+            return None
+        return SiteDiscoveryStatus(
+            site_id=site.site_id,
+            status=site.status,
+            pages_discovered=site.pages_discovered,
+            pages_failed=site.pages_failed,
+            pages_monitored=site.pages_monitored,
+            max_pages=site.max_pages,
+            monitor_interval_seconds=site.monitor_interval_seconds,
+            discovery_started_at=site.discovery_started_at,
+            discovery_completed_at=site.discovery_completed_at,
+            error_details=site.discovery_error,
+        )
+
+    def get_site_page_for_target(self, target_id: str) -> tuple[str | None, str]:
+        """Return (site_id, page_id) for a monitor target, falling back to (None, target_id)."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = ? LIMIT 1",
+                (target_id,),
+            ).fetchone()
+        if row is not None:
+            return row["site_id"], row["page_id"]
+        return None, target_id
+
+    def resolve_page_or_target(self, page_or_target_id: str) -> tuple[str | None, str, str | None] | None:
+        """Resolve either a discovered page_id or monitor target_id to (site_id, page_id, target_id)."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            page_row = conn.execute(
+                "SELECT site_id, page_id, monitor_target_id FROM discovered_pages WHERE page_id = ? LIMIT 1",
+                (page_or_target_id,),
+            ).fetchone()
+            if page_row is not None:
+                return page_row["site_id"], page_row["page_id"], page_row["monitor_target_id"]
+            target_row = conn.execute(
+                "SELECT target_id FROM monitor_targets WHERE target_id = ? LIMIT 1",
+                (page_or_target_id,),
+            ).fetchone()
+            if target_row is not None:
+                linked = conn.execute(
+                    "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = ? LIMIT 1",
+                    (page_or_target_id,),
+                ).fetchone()
+                if linked is not None:
+                    return linked["site_id"], linked["page_id"], page_or_target_id
+                return None, page_or_target_id, page_or_target_id
+        return None
+
+    def _row_to_page_snapshot(self, row: sqlite3.Row) -> PageSnapshotRecord:
+        components = _parse_json(row["components_json"], [])
+        entities = _parse_json(row["entities_json"], {})
+        layout = _parse_json(row["layout_json"], [])
+        section_hashes = _parse_json(row["section_hashes_json"], {})
+        element_hashes = _parse_json(row["element_hashes_json"], [])
+        entity_counts = {
+            k: len(v) if isinstance(v, list) else 0 for k, v in entities.items()
+        }
+        return PageSnapshotRecord(
+            snapshot_id=row["snapshot_id"],
+            site_id=row["site_id"],
+            page_id=row["page_id"],
+            target_id=row["target_id"],
+            version_number=int(row["version_number"]),
+            url=row["url"],
+            final_url=row["final_url"],
+            page_title=row["page_title"],
+            captured_at=row["captured_at"],
+            viewport={
+                "width": int(row["viewport_width"]),
+                "height": int(row["viewport_height"]),
+            },
+            page_hash=row["page_hash"],
+            dom_content_hash=row["dom_content_hash"],
+            dom_structure_hash=row["dom_structure_hash"],
+            normalized_dom_path=row["normalized_dom_path"],
+            screenshot_path=row["screenshot_path"] if "screenshot_path" in row.keys() else None,
+            component_count=len(components),
+            entity_counts=entity_counts,
+            layout_count=len(layout),
+            is_baseline=bool(row["is_baseline"]),
+            section_hashes=section_hashes,
+            element_hashes=element_hashes,
+            components=components,
+            entities=entities,
+            layout=layout,
+        )
+
+    def _row_to_page_snapshot_summary(self, row: sqlite3.Row) -> PageSnapshotSummary:
+        full = self._row_to_page_snapshot(row)
+        return PageSnapshotSummary.model_validate(full.model_dump())
+
+    def save_page_snapshot(
+        self,
+        *,
+        site_id: str | None,
+        page_id: str,
+        target_id: str,
+        url: str,
+        final_url: str,
+        page_title: str,
+        captured_at: str,
+        processed: dict[str, Any],
+        screenshot_path: str | None = None,
+        force: bool = False,
+    ) -> tuple[PageSnapshotRecord, bool]:
+        """Save a baseline or changed Phase 3 page snapshot, avoiding duplicate identical snapshots."""
+        self.init_db()
+        latest = self.get_latest_page_snapshot(target_id)
+        page_hash = str(processed["page_hash"])
+        if not force and latest is not None and latest.page_hash == page_hash:
+            return latest, False
+
+        next_version = 1 if latest is None else latest.version_number + 1
+        snapshot_id = str(uuid.uuid4())
+        is_baseline = latest is None
+
+        snap_dir = self.settings.storage_dir / "targets" / target_id / "snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        dom_file = snap_dir / f"s{next_version:04d}_dom.json.gz"
+        dom_payload = {
+            "url": processed.get("url", final_url),
+            "page_title": processed.get("page_title", page_title),
+            "normalized_dom": processed.get("normalized_dom", ""),
+            "legacy_snapshot": processed.get("legacy_snapshot", {}),
+        }
+        dom_file.write_bytes(
+            gzip.compress(
+                json.dumps(dom_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+        )
+        dom_rel = self._to_portable_path(dom_file)
+        viewport = processed.get("viewport") or {"width": 1440, "height": 900}
+
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO page_snapshots (
+                    snapshot_id, site_id, page_id, target_id, version_number,
+                    url, final_url, page_title, captured_at,
+                    viewport_width, viewport_height,
+                    page_hash, dom_content_hash, dom_structure_hash,
+                    section_hashes_json, element_hashes_json,
+                    components_json, entities_json, layout_json,
+                    normalized_dom_path, screenshot_path, is_baseline
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    snapshot_id,
+                    site_id,
+                    page_id,
+                    target_id,
+                    next_version,
+                    url,
+                    final_url,
+                    page_title,
+                    captured_at,
+                    int(viewport.get("width", 1440)),
+                    int(viewport.get("height", 900)),
+                    page_hash,
+                    str(processed["dom_content_hash"]),
+                    str(processed["dom_structure_hash"]),
+                    json.dumps(processed.get("section_hashes", {}), ensure_ascii=False),
+                    json.dumps(processed.get("element_hashes", []), ensure_ascii=False),
+                    json.dumps(processed.get("components", []), ensure_ascii=False),
+                    json.dumps(processed.get("entities", {}), ensure_ascii=False),
+                    json.dumps(processed.get("layout", []), ensure_ascii=False),
+                    dom_rel,
+                    screenshot_path,
+                    int(is_baseline),
+                ),
+            )
+        saved = self.get_page_snapshot_by_id(snapshot_id)
+        assert saved is not None
+        return saved, True
+
+    def update_page_snapshot_screenshot(self, snapshot_id: str, screenshot_path: str) -> None:
+        """Associate a valid stored screenshot path with a Phase 3 snapshot."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE page_snapshots SET screenshot_path = ? WHERE snapshot_id = ?",
+                (screenshot_path, snapshot_id),
+            )
+
+    def get_latest_page_snapshot(self, page_or_target_id: str) -> PageSnapshotRecord | None:
+        """Fetch the latest stored Phase 3 snapshot by page_id or target_id."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM page_snapshots
+                WHERE page_id = ? OR target_id = ?
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (page_or_target_id, page_or_target_id),
+            ).fetchone()
+        return self._row_to_page_snapshot(row) if row is not None else None
+
+    def get_page_snapshot_by_id(self, snapshot_id: str) -> PageSnapshotRecord | None:
+        """Fetch a single stored Phase 3 snapshot by snapshot_id."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM page_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+        return self._row_to_page_snapshot(row) if row is not None else None
+
+    def list_page_snapshots(self, page_or_target_id: str, limit: int = 50) -> list[PageSnapshotSummary]:
+        """List stored Phase 3 snapshot history for a page or target newest first."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM page_snapshots
+                WHERE page_id = ? OR target_id = ?
+                ORDER BY version_number DESC
+                LIMIT ?
+                """,
+                (page_or_target_id, page_or_target_id, limit),
+            ).fetchall()
+        return [self._row_to_page_snapshot_summary(row) for row in rows]
+
+    def load_normalized_dom(self, snapshot: PageSnapshotSummary) -> dict[str, Any]:
+        """Decompress and parse the stored normalized DOM JSON artifact."""
+        path = self.resolve_artifact_path(snapshot.normalized_dom_path)
+        raw = gzip.decompress(path.read_bytes()).decode("utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+
+    def _row_to_change_event(self, row: sqlite3.Row) -> ChangeEventRecord:
+        keys = row.keys()
+        return ChangeEventRecord(
+            event_id=row["event_id"],
+            site_id=row["site_id"],
+            page_id=row["page_id"],
+            target_id=row["target_id"],
+            previous_snapshot_id=row["previous_snapshot_id"],
+            current_snapshot_id=row["current_snapshot_id"],
+            change_category=row["change_category"],
+            severity=row["severity"],
+            classification_reason=row["classification_reason"],
+            changed_component=row["changed_component"],
+            changed_entities=_parse_json(row["changed_entities_json"], []),
+            before_values=_parse_json(row["before_values_json"], {}),
+            after_values=_parse_json(row["after_values_json"], {}),
+            detected_at=row["detected_at"],
+            status=row["status"],
+            evidence_status=row["evidence_status"] if "evidence_status" in keys and row["evidence_status"] else "none",
+            evidence_id=row["evidence_id"] if "evidence_id" in keys else None,
+            updated_at=row["updated_at"],
+        )
+
+    def create_change_event(
+        self,
+        *,
+        site_id: str | None,
+        page_id: str,
+        target_id: str,
+        previous_snapshot_id: str,
+        current_snapshot_id: str,
+        change_category: str,
+        severity: EventSeverity,
+        classification_reason: str,
+        changed_component: str,
+        changed_entities: list[dict[str, Any]],
+        before_values: dict[str, Any],
+        after_values: dict[str, Any],
+        detected_at: str | None = None,
+    ) -> tuple[ChangeEventRecord, bool]:
+        """Persist a structured change event while preventing duplicate events for the same change."""
+        self.init_db()
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "target_id": target_id,
+                    "change_category": change_category,
+                    "changed_component": changed_component,
+                    "before": before_values,
+                    "after": after_values,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        now = detected_at or utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            existing_pair = conn.execute(
+                """
+                SELECT * FROM change_events
+                WHERE target_id = ? AND previous_snapshot_id = ? AND current_snapshot_id = ?
+                LIMIT 1
+                """,
+                (target_id, previous_snapshot_id, current_snapshot_id),
+            ).fetchone()
+            if existing_pair is not None:
+                return self._row_to_change_event(existing_pair), False
+
+            latest_row = conn.execute(
+                """
+                SELECT * FROM change_events
+                WHERE target_id = ?
+                ORDER BY detected_at DESC
+                LIMIT 1
+                """,
+                (target_id,),
+            ).fetchone()
+            if (
+                latest_row is not None
+                and latest_row["event_fingerprint"] == fingerprint
+                and latest_row["status"] == "new"
+            ):
+                return self._row_to_change_event(latest_row), False
+
+            event_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO change_events (
+                    event_id, site_id, page_id, target_id,
+                    previous_snapshot_id, current_snapshot_id,
+                    change_category, severity, classification_reason,
+                    changed_component, changed_entities_json,
+                    before_values_json, after_values_json,
+                    event_fingerprint, detected_at, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                """,
+                (
+                    event_id,
+                    site_id,
+                    page_id,
+                    target_id,
+                    previous_snapshot_id,
+                    current_snapshot_id,
+                    change_category,
+                    severity,
+                    classification_reason,
+                    changed_component,
+                    json.dumps(changed_entities, ensure_ascii=False),
+                    json.dumps(before_values, ensure_ascii=False),
+                    json.dumps(after_values, ensure_ascii=False),
+                    fingerprint,
+                    now,
+                    now,
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM change_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        assert created_row is not None
+        return self._row_to_change_event(created_row), True
+
+    def get_change_event(self, event_id: str) -> ChangeEventRecord | None:
+        """Retrieve a single persisted change event by ID."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM change_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        return self._row_to_change_event(row) if row is not None else None
+
+    def list_change_events(
+        self,
+        *,
+        site_id: str | None = None,
+        page_id: str | None = None,
+        target_id: str | None = None,
+        severity: EventSeverity | None = None,
+        status: EventStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ChangeEventRecord]:
+        """List change events with optional site, page, target, severity, and status filters."""
+        self.init_db()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if site_id is not None:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        if page_id is not None:
+            clauses.append("(page_id = ? OR target_id = ?)")
+            params.extend([page_id, page_id])
+        if target_id is not None:
+            clauses.append("target_id = ?")
+            params.append(target_id)
+        if severity is not None:
+            clauses.append("severity = ?")
+            params.append(severity)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([limit, offset])
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM change_events
+                {where_sql}
+                ORDER BY detected_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_change_event(row) for row in rows]
+
+    def update_change_event_status(
+        self,
+        event_id: str,
+        status: EventStatus,
+    ) -> ChangeEventRecord | None:
+        """Update the workflow status of an existing change event."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                UPDATE change_events
+                SET status = ?, updated_at = ?
+                WHERE event_id = ?
+                """,
+                (status, utc_now_iso(), event_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM change_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        return self._row_to_change_event(row) if row is not None else None
+
+    @staticmethod
+    def _write_png_atomic(target_path: Path, data: bytes) -> None:
+        """Write PNG bytes atomically and clean up temporary file if writing fails."""
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_suffix(".png.tmp")
+        try:
+            tmp_path.write_bytes(data)
+            tmp_path.replace(target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _row_to_change_evidence(self, row: sqlite3.Row) -> ChangeEvidenceRecord:
+        regions_raw = _parse_json(row["changed_regions_json"], [])
+        return ChangeEvidenceRecord(
+            evidence_id=row["evidence_id"],
+            event_id=row["event_id"],
+            site_id=row["site_id"],
+            page_id=row["page_id"],
+            target_id=row["target_id"],
+            previous_snapshot_id=row["previous_snapshot_id"],
+            current_snapshot_id=row["current_snapshot_id"],
+            before_screenshot_path=row["before_screenshot_path"],
+            after_screenshot_path=row["after_screenshot_path"],
+            diff_screenshot_path=row["diff_screenshot_path"],
+            capture_mode=row["capture_mode"],
+            viewport_width=int(row["viewport_width"]),
+            viewport_height=int(row["viewport_height"]),
+            page_url=row["page_url"],
+            final_url=row["final_url"],
+            difference_percentage=row["difference_percentage"],
+            changed_regions=[ChangedRegion.model_validate(r) for r in regions_raw],
+            difference_summary=_parse_json(row["difference_summary_json"], {}),
+            captured_at=row["captured_at"],
+            evidence_status=row["evidence_status"],
+            error_details=row["error_details"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_change_evidence_by_event(self, event_id: str) -> ChangeEvidenceRecord | None:
+        """Fetch stored screenshot evidence metadata for an event."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM change_evidence WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        return self._row_to_change_evidence(row) if row is not None else None
+
+    def update_change_event_evidence_status(
+        self,
+        event_id: str,
+        *,
+        evidence_status: EventEvidenceStatus,
+        evidence_id: str | None = None,
+    ) -> None:
+        """Update evidence status and optional evidence_id on a change event."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE change_events
+                SET evidence_status = ?, evidence_id = COALESCE(?, evidence_id), updated_at = ?
+                WHERE event_id = ?
+                """,
+                (evidence_status, evidence_id, utc_now_iso(), event_id),
+            )
+
+    def save_change_evidence(
+        self,
+        *,
+        event: ChangeEventRecord,
+        capture_mode: CaptureMode,
+        viewport_width: int,
+        viewport_height: int,
+        page_url: str,
+        final_url: str,
+        captured_at: str,
+        before_png: bytes | None,
+        after_png: bytes | None,
+        diff_png: bytes | None,
+        difference_percentage: float | None,
+        changed_regions: list[dict[str, Any]],
+        difference_summary: dict[str, Any],
+        evidence_status: EvidenceStatus,
+        error_details: str | None = None,
+    ) -> ChangeEvidenceRecord:
+        """Persist evidence files under targets/<target_id>/evidence/<event_id>/ and metadata in SQLite."""
+        self.init_db()
+        existing = self.get_change_evidence_by_event(event.event_id)
+        if existing is not None:
+            return existing
+
+        evidence_id = str(uuid.uuid4())
+        evidence_dir = (
+            self.settings.storage_dir
+            / "targets"
+            / event.target_id
+            / "evidence"
+            / event.event_id
+        )
+
+        before_rel: str | None = None
+        after_rel: str | None = None
+        diff_rel: str | None = None
+        if before_png is not None:
+            before_file = evidence_dir / "before.png"
+            self._write_png_atomic(before_file, before_png)
+            before_rel = self._to_portable_path(before_file)
+        if after_png is not None:
+            after_file = evidence_dir / "after.png"
+            self._write_png_atomic(after_file, after_png)
+            after_rel = self._to_portable_path(after_file)
+        if diff_png is not None:
+            diff_file = evidence_dir / "diff.png"
+            self._write_png_atomic(diff_file, diff_png)
+            diff_rel = self._to_portable_path(diff_file)
+
+        now = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO change_evidence (
+                    evidence_id, event_id, site_id, page_id, target_id,
+                    previous_snapshot_id, current_snapshot_id,
+                    before_screenshot_path, after_screenshot_path, diff_screenshot_path,
+                    capture_mode, viewport_width, viewport_height,
+                    page_url, final_url, difference_percentage,
+                    changed_regions_json, difference_summary_json,
+                    captured_at, evidence_status, error_details,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evidence_id,
+                    event.event_id,
+                    event.site_id,
+                    event.page_id,
+                    event.target_id,
+                    event.previous_snapshot_id,
+                    event.current_snapshot_id,
+                    before_rel,
+                    after_rel,
+                    diff_rel,
+                    capture_mode,
+                    viewport_width,
+                    viewport_height,
+                    page_url,
+                    final_url,
+                    difference_percentage,
+                    json.dumps(changed_regions, ensure_ascii=False),
+                    json.dumps(difference_summary, ensure_ascii=False),
+                    captured_at,
+                    evidence_status,
+                    error_details,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE change_events
+                SET evidence_status = ?, evidence_id = ?, updated_at = ?
+                WHERE event_id = ?
+                """,
+                (evidence_status, evidence_id, now, event.event_id),
+            )
+
+        stored = self.get_change_evidence_by_event(event.event_id)
+        assert stored is not None
+        return stored
+
+    def list_pages_overview(
+        self,
+        *,
+        site_id: str | None = None,
+        discovery_status: PageDiscoveryStatus | None = None,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[PageOverviewRecord]]:
+        """Return paginated discovered pages joined with site, monitoring, snapshot, and event stats."""
+        self.init_db()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if site_id is not None:
+            clauses.append("dp.site_id = ?")
+            params.append(site_id)
+        if discovery_status is not None:
+            clauses.append("dp.discovery_status = ?")
+            params.append(discovery_status)
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(dp.url LIKE ? OR dp.title LIKE ? OR rs.name LIKE ?)")
+            params.extend([like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with closing(self._connect()) as conn:
+            count_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM discovered_pages dp
+                JOIN registered_sites rs ON rs.site_id = dp.site_id
+                {where_sql}
+                """,
+                tuple(params),
+            ).fetchone()
+            total_matching = int(count_row["cnt"] or 0) if count_row is not None else 0
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    dp.*,
+                    rs.name AS site_name,
+                    rs.base_url AS site_base_url,
+                    mt.enabled AS monitoring_enabled,
+                    mt.interval_seconds AS interval_seconds,
+                    mt.last_checked_at AS last_checked_at,
+                    mt.next_run_at AS next_run_at,
+                    (
+                        SELECT mc.status FROM monitor_checks mc
+                        WHERE mc.target_id = dp.monitor_target_id
+                        ORDER BY mc.checked_at DESC LIMIT 1
+                    ) AS last_check_status,
+                    (
+                        SELECT mc.error_details FROM monitor_checks mc
+                        WHERE mc.target_id = dp.monitor_target_id
+                        ORDER BY mc.checked_at DESC LIMIT 1
+                    ) AS last_check_error,
+                    (
+                        SELECT ps.page_hash FROM page_snapshots ps
+                        WHERE ps.page_id = dp.page_id OR ps.target_id = dp.monitor_target_id
+                        ORDER BY ps.version_number DESC LIMIT 1
+                    ) AS latest_page_hash,
+                    (
+                        SELECT COUNT(*) FROM page_snapshots ps
+                        WHERE ps.page_id = dp.page_id OR ps.target_id = dp.monitor_target_id
+                    ) AS snapshot_count,
+                    (
+                        SELECT COUNT(*) FROM change_events ce
+                        WHERE ce.page_id = dp.page_id OR ce.target_id = dp.monitor_target_id
+                    ) AS event_count,
+                    (
+                        SELECT MAX(ce.detected_at) FROM change_events ce
+                        WHERE ce.page_id = dp.page_id OR ce.target_id = dp.monitor_target_id
+                    ) AS last_event_at
+                FROM discovered_pages dp
+                JOIN registered_sites rs ON rs.site_id = dp.site_id
+                LEFT JOIN monitor_targets mt ON mt.target_id = dp.monitor_target_id
+                {where_sql}
+                ORDER BY dp.discovered_at DESC, dp.crawl_depth ASC
+                LIMIT ? OFFSET ?
+                """,
+                tuple([*params, limit, offset]),
+            ).fetchall()
+
+        records = [
+            PageOverviewRecord(
+                page_id=row["page_id"],
+                site_id=row["site_id"],
+                site_name=row["site_name"],
+                site_base_url=row["site_base_url"],
+                url=row["url"],
+                title=row["title"],
+                crawl_depth=int(row["crawl_depth"]),
+                discovery_status=row["discovery_status"],
+                http_status=row["http_status"],
+                error_details=row["error_details"],
+                monitor_target_id=row["monitor_target_id"],
+                monitoring_enabled=bool(row["monitoring_enabled"]) if row["monitoring_enabled"] is not None else False,
+                interval_seconds=row["interval_seconds"],
+                last_checked_at=row["last_checked_at"],
+                next_run_at=row["next_run_at"],
+                last_check_status=row["last_check_status"],
+                last_check_error=row["last_check_error"],
+                latest_page_hash=row["latest_page_hash"],
+                snapshot_count=int(row["snapshot_count"] or 0),
+                event_count=int(row["event_count"] or 0),
+                last_event_at=row["last_event_at"],
+                discovered_at=row["discovered_at"],
+            )
+            for row in rows
+        ]
+        return total_matching, records
+
+    def get_dashboard_summary(self) -> DashboardSummary:
+        """Compute aggregated dashboard counts and recent monitoring/event activity."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            site_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'discovering' THEN 1 ELSE 0 END) AS discovering
+                FROM registered_sites
+                """
+            ).fetchone()
+            page_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN discovery_status = 'discovered' THEN 1 ELSE 0 END) AS discovered,
+                    SUM(CASE WHEN discovery_status = 'failed' THEN 1 ELSE 0 END) AS failed
+                FROM discovered_pages
+                """
+            ).fetchone()
+            target_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active
+                FROM monitor_targets
+                """
+            ).fetchone()
+
+            sev_counts = {"critical": 0, "major": 0, "moderate": 0, "minor": 0}
+            status_counts = {"new": 0, "acknowledged": 0, "resolved": 0, "ignored": 0}
+            total_events = 0
+            for erow in conn.execute(
+                "SELECT severity, status, COUNT(*) AS cnt FROM change_events GROUP BY severity, status"
+            ).fetchall():
+                cnt = int(erow["cnt"] or 0)
+                total_events += cnt
+                sev = str(erow["severity"])
+                st = str(erow["status"])
+                sev_counts[sev] = sev_counts.get(sev, 0) + cnt
+                status_counts[st] = status_counts.get(st, 0) + cnt
+
+            check_rows = conn.execute(
+                "SELECT * FROM monitor_checks ORDER BY checked_at DESC LIMIT 10"
+            ).fetchall()
+            error_rows = conn.execute(
+                "SELECT * FROM monitor_checks WHERE status IN ('failed', 'blocked') ORDER BY checked_at DESC LIMIT 10"
+            ).fetchall()
+            event_rows = conn.execute(
+                "SELECT * FROM change_events ORDER BY detected_at DESC LIMIT 10"
+            ).fetchall()
+
+        return DashboardSummary(
+            total_sites=int(site_row["total"] or 0) if site_row else 0,
+            discovering_sites=int(site_row["discovering"] or 0) if site_row else 0,
+            total_discovered_pages=int(page_row["discovered"] or 0) if page_row else 0,
+            total_failed_pages=int(page_row["failed"] or 0) if page_row else 0,
+            total_targets=int(target_row["total"] or 0) if target_row else 0,
+            active_targets=int(target_row["active"] or 0) if target_row else 0,
+            total_events=total_events,
+            events_by_severity=sev_counts,
+            events_by_status=status_counts,
+            recent_checks=[self._row_to_check(r) for r in check_rows],
+            recent_events=[self._row_to_change_event(r) for r in event_rows],
+            recent_errors=[self._row_to_check(r) for r in error_rows],
+        )
+
+    def get_discovered_page(self, page_id: str) -> DiscoveredPageRecord | None:
+        """Fetch a single discovered page record by page_id."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM discovered_pages WHERE page_id = ?",
+                (page_id,),
+            ).fetchone()
+        return self._row_to_discovered_page(row) if row is not None else None
+
+    def link_page_target(self, page_id: str, target_id: str) -> None:
+        """Link a discovered page row to its monitor_target_id."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE discovered_pages SET monitor_target_id = ?, updated_at = ? WHERE page_id = ?",
+                (target_id, utc_now_iso(), page_id),
+            )
+
+    def _remove_target_artifact_dirs(
+        self,
+        target_ids: set[str],
+        extra_paths: set[str] | None = None,
+    ) -> int:
+        """Safely remove stored artifact directories and files inside storage_dir/targets."""
+        targets_root = (self.settings.storage_dir / "targets").resolve()
+        removed = 0
+        for target_id in target_ids:
+            if not target_id:
+                continue
+            target_dir = (targets_root / target_id).resolve()
+            if (
+                target_dir != targets_root
+                and target_dir.is_relative_to(targets_root)
+                and target_dir.is_dir()
+            ):
+                shutil.rmtree(target_dir, ignore_errors=True)
+                removed += 1
+
+        for raw_path in extra_paths or set():
+            if not raw_path:
+                continue
+            resolved = self.resolve_artifact_path(raw_path).resolve()
+            if (
+                resolved != targets_root
+                and resolved.is_relative_to(targets_root)
+                and resolved.is_file()
+            ):
+                resolved.unlink(missing_ok=True)
+                parent = resolved.parent
+                while parent != targets_root and parent.is_relative_to(targets_root) and parent.is_dir():
+                    if any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+                    parent = parent.parent
+        return removed
+
+    def delete_site(self, site_id: str) -> dict[str, int] | None:
+        """Transactionally delete a registered site, its pages/targets/snapshots/events/evidence, and artifact files."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            exists = conn.execute(
+                "SELECT 1 FROM registered_sites WHERE site_id = ?",
+                (site_id,),
+            ).fetchone()
+            if exists is None:
+                return None
+
+            candidate_targets: set[str] = set()
+            for sql in (
+                "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = ? AND monitor_target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = ? AND target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = ? AND target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = ? AND target_id IS NOT NULL",
+            ):
+                for row in conn.execute(sql, (site_id,)).fetchall():
+                    if row["tid"]:
+                        candidate_targets.add(str(row["tid"]))
+
+            other_referenced: set[str] = {
+                str(r["tid"])
+                for r in conn.execute(
+                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != ? AND monitor_target_id IS NOT NULL",
+                    (site_id,),
+                ).fetchall()
+                if r["tid"]
+            }
+            removable_targets = candidate_targets - other_referenced
+
+            artifact_paths: set[str] = set()
+            for row in conn.execute(
+                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = ?",
+                (site_id,),
+            ).fetchall():
+                if row["normalized_dom_path"]:
+                    artifact_paths.add(str(row["normalized_dom_path"]))
+                if row["screenshot_path"]:
+                    artifact_paths.add(str(row["screenshot_path"]))
+            for row in conn.execute(
+                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = ?",
+                (site_id,),
+            ).fetchall():
+                for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
+                    if row[col]:
+                        artifact_paths.add(str(row[col]))
+
+            del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = ?", (site_id,)).rowcount
+            del_events = conn.execute("DELETE FROM change_events WHERE site_id = ?", (site_id,)).rowcount
+            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = ?", (site_id,)).rowcount
+            del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = ?", (site_id,)).rowcount
+            del_sites = conn.execute("DELETE FROM registered_sites WHERE site_id = ?", (site_id,)).rowcount
+
+            del_targets = 0
+            for tid in removable_targets:
+                del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+
+        removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
+        return {
+            "deleted_sites": int(del_sites or 0),
+            "deleted_pages": int(del_pages or 0),
+            "deleted_targets": int(del_targets),
+            "deleted_snapshots": int(del_snapshots or 0),
+            "deleted_events": int(del_events or 0),
+            "deleted_evidence": int(del_evidence or 0),
+            "deleted_artifact_dirs": removed_dirs,
+        }
+
+    def delete_discovered_page(self, page_id: str) -> dict[str, int] | None:
+        """Transactionally delete a discovered page, unreferenced target, snapshots/events/evidence, and files."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT site_id, monitor_target_id FROM discovered_pages WHERE page_id = ?",
+                (page_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            target_id = str(row["monitor_target_id"]) if row["monitor_target_id"] else None
+            removable_targets: set[str] = set()
+            if target_id:
+                other_ref = conn.execute(
+                    "SELECT 1 FROM discovered_pages WHERE page_id != ? AND monitor_target_id = ? LIMIT 1",
+                    (page_id, target_id),
+                ).fetchone()
+                if other_ref is None:
+                    removable_targets.add(target_id)
+
+            artifact_paths: set[str] = set()
+            for srow in conn.execute(
+                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE page_id = ?",
+                (page_id,),
+            ).fetchall():
+                if srow["normalized_dom_path"]:
+                    artifact_paths.add(str(srow["normalized_dom_path"]))
+                if srow["screenshot_path"]:
+                    artifact_paths.add(str(srow["screenshot_path"]))
+            for erow in conn.execute(
+                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE page_id = ?",
+                (page_id,),
+            ).fetchall():
+                for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
+                    if erow[col]:
+                        artifact_paths.add(str(erow[col]))
+
+            del_evidence = conn.execute("DELETE FROM change_evidence WHERE page_id = ?", (page_id,)).rowcount
+            del_events = conn.execute("DELETE FROM change_events WHERE page_id = ?", (page_id,)).rowcount
+            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE page_id = ?", (page_id,)).rowcount
+            del_pages = conn.execute("DELETE FROM discovered_pages WHERE page_id = ?", (page_id,)).rowcount
+
+            del_targets = 0
+            for tid in removable_targets:
+                del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+
+        removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
+        return {
+            "deleted_pages": int(del_pages or 0),
+            "deleted_targets": int(del_targets),
+            "deleted_snapshots": int(del_snapshots or 0),
+            "deleted_events": int(del_events or 0),
+            "deleted_evidence": int(del_evidence or 0),
+            "deleted_artifact_dirs": removed_dirs,
+        }
+
+    def clear_monitoring_data(
+        self,
+        *,
+        site_id: str | None = None,
+        delete_registered_sites: bool = False,
+    ) -> dict[str, int]:
+        """Transactionally clear all or one-site monitoring data without touching the capture DB."""
+        self.init_db()
+        now = utc_now_iso()
+
+        if site_id is not None:
+            site = self.get_site(site_id)
+            if site is None:
+                raise KeyError(f"Registered site '{site_id}' not found.")
+
+            if delete_registered_sites:
+                res = self.delete_site(site_id)
+                assert res is not None
+                return res
+
+            with closing(self._connect()) as conn, conn:
+                candidate_targets: set[str] = set()
+                for sql in (
+                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = ? AND monitor_target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = ? AND target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = ? AND target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = ? AND target_id IS NOT NULL",
+                ):
+                    for row in conn.execute(sql, (site_id,)).fetchall():
+                        if row["tid"]:
+                            candidate_targets.add(str(row["tid"]))
+
+                other_referenced: set[str] = {
+                    str(r["tid"])
+                    for r in conn.execute(
+                        "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != ? AND monitor_target_id IS NOT NULL",
+                        (site_id,),
+                    ).fetchall()
+                    if r["tid"]
+                }
+                removable_targets = candidate_targets - other_referenced
+
+                artifact_paths: set[str] = set()
+                for row in conn.execute(
+                    "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = ?",
+                    (site_id,),
+                ).fetchall():
+                    if row["normalized_dom_path"]:
+                        artifact_paths.add(str(row["normalized_dom_path"]))
+                    if row["screenshot_path"]:
+                        artifact_paths.add(str(row["screenshot_path"]))
+                for row in conn.execute(
+                    "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = ?",
+                    (site_id,),
+                ).fetchall():
+                    for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
+                        if row[col]:
+                            artifact_paths.add(str(row[col]))
+
+                del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = ?", (site_id,)).rowcount
+                del_events = conn.execute("DELETE FROM change_events WHERE site_id = ?", (site_id,)).rowcount
+                del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = ?", (site_id,)).rowcount
+                del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = ?", (site_id,)).rowcount
+                del_targets = 0
+                for tid in removable_targets:
+                    del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+
+                conn.execute(
+                    """
+                    UPDATE registered_sites
+                    SET status = 'registered',
+                        discovery_started_at = NULL,
+                        discovery_completed_at = NULL,
+                        discovery_error = NULL,
+                        updated_at = ?
+                    WHERE site_id = ?
+                    """,
+                    (now, site_id),
+                )
+
+            removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
+            return {
+                "deleted_sites": 0,
+                "deleted_pages": int(del_pages or 0),
+                "deleted_targets": int(del_targets),
+                "deleted_snapshots": int(del_snapshots or 0),
+                "deleted_events": int(del_events or 0),
+                "deleted_evidence": int(del_evidence or 0),
+                "deleted_artifact_dirs": removed_dirs,
+            }
+
+        # Clear all monitoring data across the monitoring SQLite store.
+        with closing(self._connect()) as conn, conn:
+            del_evidence = conn.execute("DELETE FROM change_evidence").rowcount
+            del_events = conn.execute("DELETE FROM change_events").rowcount
+            del_snapshots = conn.execute("DELETE FROM page_snapshots").rowcount
+            del_pages = conn.execute("DELETE FROM discovered_pages").rowcount
+            conn.execute("DELETE FROM monitor_versions")
+            conn.execute("DELETE FROM monitor_checks")
+            del_targets = conn.execute("DELETE FROM monitor_targets").rowcount
+            if delete_registered_sites:
+                del_sites = conn.execute("DELETE FROM registered_sites").rowcount
+            else:
+                del_sites = 0
+                conn.execute(
+                    """
+                    UPDATE registered_sites
+                    SET status = 'registered',
+                        discovery_started_at = NULL,
+                        discovery_completed_at = NULL,
+                        discovery_error = NULL,
+                        updated_at = ?
+                    """,
+                    (now,),
+                )
+
+        targets_root = (self.settings.storage_dir / "targets").resolve()
+        removed_dirs = 0
+        if targets_root.is_dir():
+            for child in list(targets_root.iterdir()):
+                if child.is_dir() and child.is_relative_to(targets_root):
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed_dirs += 1
+                elif child.is_file() and child.is_relative_to(targets_root):
+                    child.unlink(missing_ok=True)
+
+        return {
+            "deleted_sites": int(del_sites or 0),
+            "deleted_pages": int(del_pages or 0),
+            "deleted_targets": int(del_targets or 0),
+            "deleted_snapshots": int(del_snapshots or 0),
+            "deleted_events": int(del_events or 0),
+            "deleted_evidence": int(del_evidence or 0),
+            "deleted_artifact_dirs": removed_dirs,
+        }

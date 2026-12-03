@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Columns2,
   Eye,
   GitCompare,
   Layers,
@@ -15,7 +14,6 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
-  SlidersHorizontal,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -25,8 +23,8 @@ import {
   deleteMonitorTarget,
   fetchMonitorChecks,
   fetchMonitorTargets,
-  fetchMonitorVersionDetail,
   fetchMonitorVersions,
+  fetchPagesOverview,
   resolveMonitorScreenshotUrl,
   runMonitorCheck,
 } from "../api";
@@ -36,15 +34,15 @@ import type {
   MonitorCheckStatus,
   MonitorIntervalPreset,
   MonitorTarget,
-  MonitorVersionDetailResponse,
   MonitorVersionRecord,
+  PageOverviewRecord,
 } from "../types";
 
 const INTERVAL_OPTIONS: { value: MonitorIntervalPreset; label: string }[] = [
+  { value: "custom", label: "Custom (40s default)" },
   { value: "15m", label: "15 minutes" },
   { value: "1h", label: "1 hour" },
   { value: "1d", label: "1 day" },
-  { value: "custom", label: "Custom" },
 ];
 
 function formatDate(iso: string | null | undefined): string {
@@ -53,29 +51,25 @@ function formatDate(iso: string | null | undefined): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
-function formatInterval(target: MonitorTarget): string {
-  if (target.interval_preset === "15m") return "Every 15m";
-  if (target.interval_preset === "1h") return "Every 1h";
-  if (target.interval_preset === "1d") return "Every 1d";
-  if (target.interval_seconds < 60) return `Every ${target.interval_seconds}s`;
-  if (target.interval_seconds % 60 === 0) {
-    return `Every ${target.interval_seconds / 60}m`;
-  }
-  return `Every ${target.interval_seconds}s`;
+function formatInterval(seconds: number): string {
+  if (seconds < 60) return `Every ${seconds}s`;
+  if (seconds % 3600 === 0) return `Every ${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `Every ${seconds / 60}m`;
+  return `Every ${seconds}s`;
 }
 
 function CheckStatusBadge({ status }: { status?: MonitorCheckStatus | null }) {
   if (!status) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-300 ring-1 ring-slate-700">
+      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 ring-1 ring-slate-200">
         <Clock className="h-3 w-3" />
-        Pending check
+        Pending
       </span>
     );
   }
   if (status === "changed") {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30">
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700 ring-1 ring-amber-200">
         <Activity className="h-3 w-3" />
         Changed
       </span>
@@ -83,44 +77,29 @@ function CheckStatusBadge({ status }: { status?: MonitorCheckStatus | null }) {
   }
   if (status === "baseline_saved" || status === "unchanged") {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/30">
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
         <CheckCircle2 className="h-3 w-3" />
-        {status === "baseline_saved" ? "Baseline saved" : "Unchanged"}
+        {status === "baseline_saved" ? "Baseline" : "Unchanged"}
       </span>
     );
   }
   if (status === "blocked") {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-orange-500/15 px-2.5 py-0.5 text-xs font-medium text-orange-300 ring-1 ring-orange-500/30">
+      <span className="inline-flex items-center gap-1 rounded-full bg-orange-50 px-2.5 py-0.5 text-xs font-medium text-orange-700 ring-1 ring-orange-200">
         <ShieldAlert className="h-3 w-3" />
         Blocked
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300 ring-1 ring-rose-500/30">
+    <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-700 ring-1 ring-rose-200">
       <XCircle className="h-3 w-3" />
       Failed
     </span>
   );
 }
 
-function ClassificationBadge({ label }: { label: string }) {
-  const isPrice = label === "price_changed";
-  const isRemoval = label === "item_deleted";
-  const tone = isPrice
-    ? "bg-amber-500/15 text-amber-200 ring-amber-500/40"
-    : isRemoval
-      ? "bg-rose-500/15 text-rose-200 ring-rose-500/40"
-      : "bg-indigo-500/15 text-indigo-200 ring-indigo-500/40";
-  return (
-    <span className={`inline-flex rounded-md px-2 py-0.5 text-xs font-medium ring-1 ${tone}`}>
-      {label.replace(/_/g, " ")}
-    </span>
-  );
-}
-
-function ScreenshotFrame({
+function VersionImageFrame({
   version,
   label,
   regions,
@@ -131,53 +110,41 @@ function ScreenshotFrame({
   regions: ChangedRegion[];
   showBoxes: boolean;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
   const src = resolveMonitorScreenshotUrl(version);
 
   useEffect(() => {
-    setImgFailed(false);
+    setFailed(false);
   }, [version.version_id]);
 
   const width = Math.max(1, version.screenshot_width || 1440);
   const height = Math.max(1, version.screenshot_height || 900);
 
   return (
-    <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="font-semibold text-white">
+        <span className="font-semibold text-slate-900">
           {label}: v{version.version_number}
           {version.is_baseline ? " (Baseline)" : ""}
         </span>
-        <span className="text-slate-400">
+        <span className="text-slate-500">
           {version.screenshot_width}×{version.screenshot_height} · {formatDate(version.captured_at)}
         </span>
       </div>
-
-      <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
-        {!imgFailed ? (
+      <div className="relative overflow-hidden rounded-lg border border-slate-200 bg-white">
+        {!failed ? (
           <img
             src={src}
             alt={`${label} v${version.version_number}`}
-            onError={() => setImgFailed(true)}
+            onError={() => setFailed(true)}
             className="block w-full object-contain"
           />
         ) : (
-          <div
-            className="relative flex w-full flex-col items-center justify-center gap-2 p-6 text-center"
-            style={{ aspectRatio: `${width} / ${Math.min(height, width * 1.2)}` }}
-          >
-            <Eye className="h-6 w-6 text-slate-500" />
-            <p className="text-xs font-medium text-slate-300">
-              Screenshot image preview unavailable via HTTP
-            </p>
-            <p className="max-w-md text-[11px] text-slate-400">
-              Stored artifact: <span className="font-mono text-slate-300">{version.screenshot_path}</span>
-              . Mount a screenshot serving endpoint or configure{" "}
-              <code className="text-slate-300">VITE_MONITOR_SCREENSHOT_BASE</code> to render PNGs inline.
-            </p>
+          <div className="flex flex-col items-center justify-center gap-1.5 p-8 text-center text-xs text-slate-500">
+            <Eye className="h-5 w-5 text-slate-400" />
+            <span>Screenshot image unavailable.</span>
           </div>
         )}
-
         {showBoxes && regions.length > 0 && (
           <svg
             viewBox={`0 0 ${width} ${height}`}
@@ -192,7 +159,7 @@ function ScreenshotFrame({
                 width={reg.width}
                 height={reg.height}
                 fill="rgba(245, 158, 11, 0.14)"
-                stroke="#f59e0b"
+                stroke="#d97706"
                 strokeWidth={Math.max(2, Math.round(width / 360))}
               />
             ))}
@@ -203,105 +170,102 @@ function ScreenshotFrame({
   );
 }
 
-export default function WebsiteMonitoring() {
+export default function WebsiteMonitoring({
+  initialTargetId,
+  onOpenSnapshots,
+  onOpenEvents,
+}: {
+  initialTargetId?: string | null;
+  onOpenSnapshots?: (pageId: string) => void;
+  onOpenEvents?: (pageId: string) => void;
+}) {
   const [targets, setTargets] = useState<MonitorTarget[]>([]);
+  const [pagesOverview, setPagesOverview] = useState<PageOverviewRecord[]>([]);
   const [latestCheckByTarget, setLatestCheckByTarget] = useState<
     Record<string, MonitorCheckRecord | null>
   >({});
-  const [loadingTargets, setLoadingTargets] = useState(true);
-  const [connectionError, setConnectionError] = useState<{
-    isUnmounted: boolean;
-    message: string;
-  } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
-  // Create target form state
+  // Add standalone target form
   const [urlInput, setUrlInput] = useState("");
   const [nameInput, setNameInput] = useState("");
-  const [intervalPreset, setIntervalPreset] = useState<MonitorIntervalPreset>("1h");
-  const [customSeconds, setCustomSeconds] = useState(300);
+  const [intervalPreset, setIntervalPreset] = useState<MonitorIntervalPreset>("custom");
+  const [customSeconds, setCustomSeconds] = useState(40);
   const [isCreating, setIsCreating] = useState(false);
-  const [formFeedback, setFormFeedback] = useState<{
-    type: "success" | "error";
-    message: string;
-  } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
-  // Per-target action states
   const [runningCheckId, setRunningCheckId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Selected target inspection state
-  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
+  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(initialTargetId ?? null);
   const [checks, setChecks] = useState<MonitorCheckRecord[]>([]);
   const [versions, setVersions] = useState<MonitorVersionRecord[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<"changes" | "versions" | "compare" | "checks">(
-    "changes"
-  );
-
-  // Version detail & before/after comparison
-  const [selectedVersionDetail, setSelectedVersionDetail] =
-    useState<MonitorVersionDetailResponse | null>(null);
-  const [loadingVersionDetail, setLoadingVersionDetail] = useState(false);
-  const [beforeVersionId, setBeforeVersionId] = useState<string>("");
-  const [afterVersionId, setAfterVersionId] = useState<string>("");
-  const [compareMode, setCompareMode] = useState<"side_by_side" | "slider">("side_by_side");
-  const [sliderPosition, setSliderPosition] = useState(50);
+  const [detailTab, setDetailTab] = useState<"checks" | "versions" | "compare">("checks");
+  const [beforeVersionId, setBeforeVersionId] = useState("");
+  const [afterVersionId, setAfterVersionId] = useState("");
   const [showRegionBoxes, setShowRegionBoxes] = useState(true);
-  const [sliderBeforeFailed, setSliderBeforeFailed] = useState(false);
-  const [sliderAfterFailed, setSliderAfterFailed] = useState(false);
 
-  const selectedTarget = useMemo(
-    () => targets.find((t) => t.target_id === selectedTargetId) ?? null,
-    [targets, selectedTargetId]
-  );
+  useEffect(() => {
+    if (initialTargetId) {
+      setSelectedTargetId(initialTargetId);
+    }
+  }, [initialTargetId]);
 
-  const loadTargets = useCallback(async () => {
-    setLoadingTargets(true);
+  const loadData = useCallback(async () => {
+    setLoading(true);
     setConnectionError(null);
     try {
-      const res = await fetchMonitorTargets();
-      setTargets(res.targets);
+      const [targetsRes, pagesRes] = await Promise.all([
+        fetchMonitorTargets(),
+        fetchPagesOverview({ limit: 200, offset: 0 }).catch(() => ({
+          total: 0,
+          limit: 200,
+          offset: 0,
+          pages: [],
+        })),
+      ]);
+      setTargets(targetsRes.targets);
+      setPagesOverview(pagesRes.pages);
 
-      // Fetch most recent check per target so status is visible in the overview list.
       const latestEntries = await Promise.all(
-        res.targets.map(async (target) => {
+        targetsRes.targets.slice(0, 40).map(async (t) => {
           try {
-            const checkRes = await fetchMonitorChecks(target.target_id, 1);
-            return [target.target_id, checkRes.checks[0] ?? null] as const;
+            const c = await fetchMonitorChecks(t.target_id, 1);
+            return [t.target_id, c.checks[0] ?? null] as const;
           } catch {
-            return [target.target_id, null] as const;
+            return [t.target_id, null] as const;
           }
         })
       );
       setLatestCheckByTarget(Object.fromEntries(latestEntries));
 
       setSelectedTargetId((prev) => {
-        if (prev && res.targets.some((t) => t.target_id === prev)) return prev;
-        return res.targets[0]?.target_id ?? null;
+        if (prev && targetsRes.targets.some((t) => t.target_id === prev)) return prev;
+        return targetsRes.targets[0]?.target_id ?? null;
       });
     } catch (err) {
-      const isUnmounted = err instanceof ApiError && err.status === 404;
-      setConnectionError({
-        isUnmounted,
-        message: isUnmounted
-          ? "Monitoring API endpoints returned 404. The change_monitor router is not mounted on the active backend yet."
+      const msg =
+        err instanceof ApiError && err.status === 404
+          ? "Monitoring API endpoints returned 404."
           : err instanceof Error
             ? err.message
-            : "Unable to reach the monitoring API.",
-      });
+            : "Unable to reach the monitoring API.";
+      setConnectionError(msg);
       setTargets([]);
     } finally {
-      setLoadingTargets(false);
+      setLoading(false);
     }
   }, []);
 
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
   const loadTargetDetails = useCallback(async (targetId: string) => {
     setLoadingDetail(true);
-    setDetailError(null);
-    setSelectedVersionDetail(null);
     try {
       const [checksRes, versionsRes] = await Promise.all([
         fetchMonitorChecks(targetId, 50),
@@ -309,36 +273,16 @@ export default function WebsiteMonitoring() {
       ]);
       setChecks(checksRes.checks);
       setVersions(versionsRes.versions);
-      if (checksRes.checks[0]) {
-        setLatestCheckByTarget((prev) => ({
-          ...prev,
-          [targetId]: checksRes.checks[0],
-        }));
-      }
-
       if (versionsRes.versions.length > 0) {
         const newest = versionsRes.versions[0];
-        const previous = versionsRes.versions[1] ?? newest;
+        const prev = versionsRes.versions[1] ?? newest;
         setAfterVersionId(newest.version_id);
-        setBeforeVersionId(previous.version_id);
-
-        setLoadingVersionDetail(true);
-        try {
-          const detail = await fetchMonitorVersionDetail(newest.version_id);
-          setSelectedVersionDetail(detail);
-        } catch {
-          setSelectedVersionDetail(null);
-        } finally {
-          setLoadingVersionDetail(false);
-        }
+        setBeforeVersionId(prev.version_id);
       } else {
-        setBeforeVersionId("");
         setAfterVersionId("");
+        setBeforeVersionId("");
       }
-    } catch (err) {
-      setDetailError(
-        err instanceof Error ? err.message : "Failed to load monitoring history."
-      );
+    } catch {
       setChecks([]);
       setVersions([]);
     } finally {
@@ -347,49 +291,51 @@ export default function WebsiteMonitoring() {
   }, []);
 
   useEffect(() => {
-    void loadTargets();
-  }, [loadTargets]);
-
-  useEffect(() => {
     if (selectedTargetId) {
       void loadTargetDetails(selectedTargetId);
     } else {
       setChecks([]);
       setVersions([]);
-      setSelectedVersionDetail(null);
     }
   }, [selectedTargetId, loadTargetDetails]);
 
+  const pageByTargetId = useMemo(() => {
+    const map: Record<string, PageOverviewRecord> = {};
+    for (const p of pagesOverview) {
+      if (p.monitor_target_id) map[p.monitor_target_id] = p;
+    }
+    return map;
+  }, [pagesOverview]);
+
+  const selectedTarget = useMemo(
+    () => targets.find((t) => t.target_id === selectedTargetId) ?? null,
+    [targets, selectedTargetId]
+  );
+
+  const selectedPage = selectedTarget ? pageByTargetId[selectedTarget.target_id] ?? null : null;
+
   const handleCreateTarget = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmedUrl = urlInput.trim();
-    if (!trimmedUrl) {
-      setFormFeedback({ type: "error", message: "Please enter a website URL." });
-      return;
-    }
-
+    if (!urlInput.trim()) return;
     setIsCreating(true);
-    setFormFeedback(null);
+    setFeedback(null);
     try {
       const created = await createMonitorTarget({
-        url: trimmedUrl,
+        url: urlInput.trim(),
         name: nameInput.trim() || undefined,
         interval_preset: intervalPreset,
         custom_interval_seconds:
-          intervalPreset === "custom" ? Math.max(1, Number(customSeconds) || 60) : undefined,
+          intervalPreset === "custom" ? Math.max(1, Number(customSeconds) || 40) : undefined,
       });
       setUrlInput("");
       setNameInput("");
-      setFormFeedback({
-        type: "success",
-        message: `Added monitor target '${created.name}' (${formatInterval(created)}).`,
-      });
-      await loadTargets();
+      await loadData();
       setSelectedTargetId(created.target_id);
+      setFeedback({ type: "success", message: `Added monitor target '${created.name}'.` });
     } catch (err) {
-      setFormFeedback({
+      setFeedback({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to create monitoring target.",
+        message: err instanceof Error ? err.message : "Failed to add monitoring target.",
       });
     } finally {
       setIsCreating(false);
@@ -398,23 +344,21 @@ export default function WebsiteMonitoring() {
 
   const handleRunCheck = async (targetId: string) => {
     setRunningCheckId(targetId);
-    setFormFeedback(null);
+    setFeedback(null);
     try {
       const result = await runMonitorCheck(targetId);
       setLatestCheckByTarget((prev) => ({ ...prev, [targetId]: result }));
-      await loadTargets();
+      await loadData();
       setSelectedTargetId(targetId);
       await loadTargetDetails(targetId);
-      setFormFeedback({
+      setFeedback({
         type: result.status === "failed" || result.status === "blocked" ? "error" : "success",
-        message: `Check completed with status '${result.status}'${
-          result.new_version_number ? ` (saved v${result.new_version_number})` : ""
-        }.`,
+        message: `Check completed with status '${result.status}'.`,
       });
     } catch (err) {
-      setFormFeedback({
+      setFeedback({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to run monitoring check.",
+        message: err instanceof Error ? err.message : "Check failed.",
       });
     } finally {
       setRunningCheckId(null);
@@ -423,7 +367,6 @@ export default function WebsiteMonitoring() {
 
   const handleToggleEnabled = async (target: MonitorTarget) => {
     setTogglingId(target.target_id);
-    setFormFeedback(null);
     try {
       await createMonitorTarget({
         target_id: target.target_id,
@@ -443,11 +386,11 @@ export default function WebsiteMonitoring() {
         allow_private_urls: target.allow_private_urls,
         enabled: !target.enabled,
       });
-      await loadTargets();
+      await loadData();
     } catch (err) {
-      setFormFeedback({
+      setFeedback({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to update target status.",
+        message: err instanceof Error ? err.message : "Failed to toggle target.",
       });
     } finally {
       setTogglingId(null);
@@ -456,39 +399,20 @@ export default function WebsiteMonitoring() {
 
   const handleDeleteTarget = async (targetId: string) => {
     setDeletingId(targetId);
-    setFormFeedback(null);
     try {
       await deleteMonitorTarget(targetId);
-      setConfirmDeleteId(null);
-      if (selectedTargetId === targetId) {
-        setSelectedTargetId(null);
-      }
-      await loadTargets();
+      if (selectedTargetId === targetId) setSelectedTargetId(null);
+      await loadData();
     } catch (err) {
-      setFormFeedback({
+      setFeedback({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to delete monitoring target.",
+        message: err instanceof Error ? err.message : "Failed to delete target.",
       });
     } finally {
       setDeletingId(null);
     }
   };
 
-  const handleInspectVersion = async (versionId: string) => {
-    setLoadingVersionDetail(true);
-    try {
-      const detail = await fetchMonitorVersionDetail(versionId);
-      setSelectedVersionDetail(detail);
-    } catch (err) {
-      setDetailError(
-        err instanceof Error ? err.message : "Failed to load version details."
-      );
-    } finally {
-      setLoadingVersionDetail(false);
-    }
-  };
-
-  const latestCheck = checks[0] ?? null;
   const beforeVersion = useMemo(
     () => versions.find((v) => v.version_id === beforeVersionId) ?? null,
     [versions, beforeVersionId]
@@ -498,831 +422,400 @@ export default function WebsiteMonitoring() {
     [versions, afterVersionId]
   );
 
-  useEffect(() => {
-    setSliderBeforeFailed(false);
-    setSliderAfterFailed(false);
-  }, [beforeVersionId, afterVersionId]);
-
-  const activeRegions =
-    afterVersion?.changed_regions.length
-      ? afterVersion.changed_regions
-      : latestCheck?.changed_regions ?? [];
-
   return (
     <div className="space-y-6">
-      {/* API Connection Status Notice (when router not mounted or unreachable) */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">Page Monitoring</h2>
+          <p className="text-sm text-slate-500">
+            Independent page monitoring intervals, latest hashes, snapshot/event counts, and check history.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadData()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
+      </div>
+
       {connectionError && (
-        <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-amber-500/40 bg-amber-950/30 p-5 text-amber-100">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
-            <div className="space-y-1 text-sm">
-              <p className="font-semibold text-amber-200">
-                {connectionError.isUnmounted
-                  ? "Monitoring API Router Not Mounted"
-                  : "Monitoring API Connection Error"}
-              </p>
-              <p className="text-xs text-amber-200/80">{connectionError.message}</p>
-              <p className="text-xs text-amber-300/80">
-                Mount <code className="rounded bg-slate-900/80 px-1.5 py-0.5">app.change_monitor.api.router</code>{" "}
-                in FastAPI or point{" "}
-                <code className="rounded bg-slate-900/80 px-1.5 py-0.5">VITE_MONITOR_API_BASE</code>{" "}
-                to a running monitor service, then refresh.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadTargets()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/25"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Retry Connection
-          </button>
+        <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+          <span>{connectionError}</span>
         </div>
       )}
 
-      {/* Create Monitored Website Form */}
-      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 shadow-xl">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-white">
-              Website Change Detection &amp; Monitoring
-            </h2>
-            <p className="text-xs text-slate-400">
-              Track DOM semantic changes, pricing shifts, and SSIM/OpenCV visual diffs across
-              scheduled intervals
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadTargets()}
-            disabled={loadingTargets}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingTargets ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-        </div>
-
-        <form onSubmit={handleCreateTarget} className="mt-4 grid gap-3 md:grid-cols-12">
-          <div className="md:col-span-5">
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              Website URL
-            </label>
+      {/* Add Direct Monitoring Target */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+        <h3 className="text-sm font-semibold text-slate-900">Add Direct Page Target</h3>
+        <form onSubmit={handleCreateTarget} className="mt-3 grid gap-3 sm:grid-cols-12">
+          <div className="sm:col-span-5">
             <input
               type="url"
               required
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               placeholder="https://example.com/pricing"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/90 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
             />
           </div>
-
-          <div className="md:col-span-3">
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              Website Name
-            </label>
+          <div className="sm:col-span-3">
             <input
               type="text"
               value={nameInput}
               onChange={(e) => setNameInput(e.target.value)}
-              placeholder="Competitor Pricing"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/90 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30"
+              placeholder="Display name (optional)"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
             />
           </div>
-
-          <div className={intervalPreset === "custom" ? "md:col-span-2" : "md:col-span-2"}>
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              Interval
-            </label>
+          <div className="sm:col-span-2">
             <select
               value={intervalPreset}
               onChange={(e) => setIntervalPreset(e.target.value as MonitorIntervalPreset)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/90 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
             >
-              {INTERVAL_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
+              {INTERVAL_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
                 </option>
               ))}
             </select>
           </div>
-
           {intervalPreset === "custom" && (
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Custom (sec)
-              </label>
+            <div className="sm:col-span-1">
               <input
                 type="number"
                 min={1}
                 value={customSeconds}
-                onChange={(e) => setCustomSeconds(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950/90 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
+                onChange={(e) => setCustomSeconds(Math.max(1, Number(e.target.value) || 40))}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
+                title="Custom interval in seconds"
               />
             </div>
           )}
-
-          <div className={`flex items-end ${intervalPreset === "custom" ? "md:col-span-12" : "md:col-span-2"}`}>
+          <div className={intervalPreset === "custom" ? "sm:col-span-1" : "sm:col-span-2"}>
             <button
               type="submit"
               disabled={isCreating}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
+              className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-teal-600 px-3 py-2 text-xs font-medium text-white hover:bg-teal-500 disabled:opacity-60"
             >
-              {isCreating ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Plus className="h-4 w-4" />
-              )}
-              Add Monitor
+              {isCreating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+              Add
             </button>
           </div>
         </form>
-
-        {formFeedback && (
-          <div
-            className={`mt-4 flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs ${
-              formFeedback.type === "success"
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-                : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+        {feedback && (
+          <p
+            className={`mt-2.5 text-xs ${
+              feedback.type === "success" ? "text-emerald-700" : "text-rose-700"
             }`}
           >
-            {formFeedback.type === "success" ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            ) : (
-              <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
-            )}
-            <span>{formFeedback.message}</span>
-          </div>
+            {feedback.message}
+          </p>
         )}
       </section>
 
-      {/* Monitored Websites Table / List */}
-      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-          <div>
-            <h3 className="text-base font-semibold text-white">
-              Monitored Websites ({targets.length})
-            </h3>
-            <p className="text-xs text-slate-400">
-              Select a target to inspect detected changes, versions, and visual comparisons
-            </p>
-          </div>
-        </div>
-
-        {loadingTargets ? (
-          <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-400">
-            <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-            Loading monitored websites...
-          </div>
-        ) : targets.length === 0 ? (
-          <div className="py-12 text-center text-sm text-slate-400">
-            {connectionError
-              ? "No monitoring targets loaded because the monitoring API is currently unreachable."
-              : "No websites are currently monitored. Add a URL above to capture a baseline version."}
-          </div>
-        ) : (
-          <div className="mt-4 space-y-3">
-            {targets.map((target) => {
-              const latest = latestCheckByTarget[target.target_id] ?? null;
-              const isSelected = target.target_id === selectedTargetId;
-              const isChecking = runningCheckId === target.target_id;
-              const isToggling = togglingId === target.target_id;
-              const isDeleting = deletingId === target.target_id;
-
-              return (
-                <div
-                  key={target.target_id}
-                  onClick={() => setSelectedTargetId(target.target_id)}
-                  className={`cursor-pointer rounded-xl border p-4 transition ${
-                    isSelected
-                      ? "border-indigo-500/60 bg-slate-950/90 shadow-lg"
-                      : "border-slate-800 bg-slate-950/40 hover:border-slate-700"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-white">{target.name}</span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${
-                            target.enabled
-                              ? "bg-emerald-500/10 text-emerald-300 ring-emerald-500/30"
-                              : "bg-slate-800 text-slate-400 ring-slate-700"
-                          }`}
-                        >
-                          {target.enabled ? "Enabled" : "Disabled"}
-                        </span>
-                        <CheckStatusBadge status={latest?.status} />
-                        <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                          {target.latest_version > 0 ? `v${target.latest_version}` : "No baseline"}
-                        </span>
-                        <span className="rounded bg-slate-800/80 px-2 py-0.5 text-[11px] text-slate-400">
-                          {formatInterval(target)}
-                        </span>
-                      </div>
-                      <p className="truncate text-xs text-slate-400">{target.url}</p>
-                      <p className="text-[11px] text-slate-500">
-                        Last check: {formatDate(target.last_checked_at)}
-                        {target.next_run_at ? ` · Next due: ${formatDate(target.next_run_at)}` : ""}
-                      </p>
-                    </div>
-
-                    <div
-                      className="flex flex-wrap items-center gap-2"
-                      onClick={(e) => e.stopPropagation()}
+      {/* Monitored Pages Table */}
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+              <tr>
+                <th className="px-4 py-3 font-medium">Page URL &amp; Title</th>
+                <th className="px-4 py-3 font-medium">Parent Website</th>
+                <th className="px-4 py-3 font-medium">Status</th>
+                <th className="px-4 py-3 font-medium">Interval</th>
+                <th className="px-4 py-3 font-medium">Last Checked</th>
+                <th className="px-4 py-3 font-medium">Last Change</th>
+                <th className="px-4 py-3 font-medium">Latest Hash</th>
+                <th className="px-4 py-3 font-medium">Snapshots / Events</th>
+                <th className="px-4 py-3 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {targets.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
+                    {loading ? "Loading monitored pages…" : "No monitoring targets registered yet."}
+                  </td>
+                </tr>
+              ) : (
+                targets.map((t) => {
+                  const pageInfo = pageByTargetId[t.target_id];
+                  const latestChk = latestCheckByTarget[t.target_id];
+                  const isSelected = t.target_id === selectedTargetId;
+                  return (
+                    <tr
+                      key={t.target_id}
+                      onClick={() => setSelectedTargetId(t.target_id)}
+                      className={`cursor-pointer transition ${
+                        isSelected ? "bg-teal-50/50" : "hover:bg-slate-50"
+                      }`}
                     >
-                      <button
-                        type="button"
-                        disabled={isChecking}
-                        onClick={() => void handleRunCheck(target.target_id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+                      <td className="max-w-[230px] px-4 py-3">
+                        <p className="truncate font-medium text-slate-900">
+                          {pageInfo?.title || t.name}
+                        </p>
+                        <p className="truncate text-[11px] text-slate-500">{t.url}</p>
+                      </td>
+                      <td className="px-4 py-3 text-slate-700">
+                        {pageInfo?.site_name || t.domain}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-col gap-1">
+                          <CheckStatusBadge status={latestChk?.status ?? pageInfo?.last_check_status} />
+                          <span className="text-[10px] text-slate-400">
+                            {t.enabled ? "Active" : "Paused"}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-slate-600">
+                        {formatInterval(t.interval_seconds)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-slate-500">
+                        {formatDate(t.last_checked_at)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-slate-500">
+                        {formatDate(pageInfo?.last_event_at)}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-600">
+                        {pageInfo?.latest_page_hash ? `${pageInfo.latest_page_hash.slice(0, 12)}…` : "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-slate-700">
+                        {pageInfo?.snapshot_count ?? t.latest_version} snap · {pageInfo?.event_count ?? 0} evt
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-4 py-3 text-right space-x-1.5"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        {isChecking ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Play className="h-3.5 w-3.5" />
-                        )}
-                        Run Check
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isToggling}
-                        onClick={() => void handleToggleEnabled(target)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white disabled:opacity-60"
-                      >
-                        {target.enabled ? (
-                          <>
-                            <PauseCircle className="h-3.5 w-3.5 text-amber-400" />
-                            Disable
-                          </>
-                        ) : (
-                          <>
-                            <PlayCircle className="h-3.5 w-3.5 text-emerald-400" />
-                            Enable
-                          </>
-                        )}
-                      </button>
-
-                      {confirmDeleteId === target.target_id ? (
-                        <span className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/40 px-2 py-1 text-xs">
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => void handleDeleteTarget(target.target_id)}
-                            className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500 disabled:opacity-60"
-                          >
-                            {isDeleting ? "Deleting..." : "Confirm"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="px-1.5 text-slate-300 hover:text-white"
-                          >
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(target.target_id)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                          disabled={runningCheckId === t.target_id}
+                          onClick={() => void handleRunCheck(t.target_id)}
+                          className="inline-flex items-center gap-1 rounded border border-teal-200 bg-teal-50 px-2 py-1 text-[11px] font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50"
+                        >
+                          {runningCheckId === t.target_id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Play className="h-3 w-3" />
+                          )}
+                          Check
+                        </button>
+                        <button
+                          type="button"
+                          disabled={togglingId === t.target_id}
+                          onClick={() => void handleToggleEnabled(t)}
+                          className="inline-flex items-center rounded border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50"
+                          title={t.enabled ? "Pause target" : "Resume target"}
+                        >
+                          {t.enabled ? <PauseCircle className="h-3.5 w-3.5" /> : <PlayCircle className="h-3.5 w-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingId === t.target_id}
+                          onClick={() => void handleDeleteTarget(t.target_id)}
+                          className="inline-flex items-center rounded border border-slate-200 bg-white p-1 text-rose-600 hover:bg-rose-50"
+                          title="Delete target"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          Delete
                         </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-      {/* Selected Target Details: Changes, Versions, Screenshot Comparison, Check Log */}
+      {/* Selected Page / Target History Inspector */}
       {selectedTarget && (
-        <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-2xl">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+        <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
             <div>
-              <h3 className="text-base font-semibold text-white">
-                {selectedTarget.name} — Inspection &amp; History
+              <h3 className="text-sm font-semibold text-slate-900">
+                Inspecting: {selectedPage?.title || selectedTarget.name}
               </h3>
-              <p className="text-xs text-slate-400">{selectedTarget.url}</p>
+              <p className="text-xs text-slate-500">{selectedTarget.url}</p>
             </div>
-
-            <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-950 p-1">
-              {(
-                [
-                  { id: "changes", label: "Detected Changes" },
-                  { id: "versions", label: `Versions (${versions.length})` },
-                  { id: "compare", label: "Before / After" },
-                  { id: "checks", label: `Checks (${checks.length})` },
-                ] as const
-              ).map((tab) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenSnapshots && (
                 <button
-                  key={tab.id}
                   type="button"
-                  onClick={() => setDetailTab(tab.id)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                    detailTab === tab.id
-                      ? "bg-indigo-600 text-white"
-                      : "text-slate-400 hover:text-white"
-                  }`}
+                  onClick={() => onOpenSnapshots(selectedPage?.page_id ?? selectedTarget.target_id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-50"
                 >
-                  {tab.label}
+                  <Layers className="h-3.5 w-3.5" />
+                  Snapshot Explorer
                 </button>
-              ))}
+              )}
+              {onOpenEvents && (
+                <button
+                  type="button"
+                  onClick={() => onOpenEvents(selectedPage?.page_id ?? selectedTarget.target_id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-50"
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  Page Events
+                </button>
+              )}
             </div>
           </div>
 
-          {detailError && (
-            <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              {detailError}
-            </div>
-          )}
+          <div className="flex gap-2">
+            {(
+              [
+                { id: "checks", label: `Check History (${checks.length})` },
+                { id: "versions", label: `Saved Versions (${versions.length})` },
+                { id: "compare", label: "Version Compare" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setDetailTab(t.id)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  detailTab === t.id
+                    ? "bg-teal-600 text-white"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
 
           {loadingDetail ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-              Loading target history...
+            <div className="flex items-center gap-2 py-6 text-xs text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading history…
             </div>
+          ) : detailTab === "checks" ? (
+            checks.length === 0 ? (
+              <p className="py-4 text-xs text-slate-500">No checks recorded yet.</p>
+            ) : (
+              <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 text-slate-600">
+                    <tr className="border-b border-slate-200">
+                      <th className="px-3 py-2 font-medium">Checked At</th>
+                      <th className="px-3 py-2 font-medium">Status</th>
+                      <th className="px-3 py-2 font-medium">Tier 1</th>
+                      <th className="px-3 py-2 font-medium">Duration</th>
+                      <th className="px-3 py-2 font-medium">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {checks.map((c) => (
+                      <tr key={c.check_id}>
+                        <td className="px-3 py-2 text-slate-700">{formatDate(c.checked_at)}</td>
+                        <td className="px-3 py-2">
+                          <CheckStatusBadge status={c.status} />
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">{c.tier1_decision ?? "—"}</td>
+                        <td className="px-3 py-2 text-slate-600">{c.duration_seconds.toFixed(2)}s</td>
+                        <td className="max-w-[280px] truncate px-3 py-2 text-slate-500">
+                          {c.error_details || (c.change_classifications.length ? c.change_classifications.join(", ") : "OK")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : detailTab === "versions" ? (
+            versions.length === 0 ? (
+              <p className="py-4 text-xs text-slate-500">No saved monitor versions yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {versions.map((v) => (
+                  <div
+                    key={v.version_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3.5 py-2.5 text-xs"
+                  >
+                    <div>
+                      <span className="font-semibold text-slate-900">
+                        v{v.version_number} {v.is_baseline ? "(Baseline)" : ""}
+                      </span>
+                      <span className="ml-2 text-slate-500">{formatDate(v.captured_at)}</span>
+                    </div>
+                    <div className="flex items-center gap-2 text-slate-600">
+                      <span>
+                        {v.screenshot_width}×{v.screenshot_height}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        DOM: {v.fingerprints.dom_content_hash.slice(0, 10)}…
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : versions.length === 0 ? (
+            <p className="py-4 text-xs text-slate-500">Need at least one saved version to compare.</p>
           ) : (
-            <div className="mt-5">
-              {/* Detected Changes View */}
-              {detailTab === "changes" && (
-                <div className="space-y-4">
-                  {!latestCheck ? (
-                    <p className="py-8 text-center text-sm text-slate-400">
-                      No checks recorded yet. Click <strong>Run Check</strong> to capture the
-                      initial baseline.
-                    </p>
-                  ) : (
-                    <>
-                      <div className="grid gap-3 sm:grid-cols-4">
-                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                          <div className="text-[11px] text-slate-400">Latest Status</div>
-                          <div className="mt-1">
-                            <CheckStatusBadge status={latestCheck.status} />
-                          </div>
-                        </div>
-                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                          <div className="text-[11px] text-slate-400">Tier 1 Decision</div>
-                          <div className="mt-1 text-sm font-medium text-white">
-                            {latestCheck.tier1_decision || "—"}
-                          </div>
-                        </div>
-                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                          <div className="text-[11px] text-slate-400">Visual Similarity (SSIM)</div>
-                          <div className="mt-1 text-sm font-medium text-white">
-                            {latestCheck.ssim_score != null
-                              ? `${(latestCheck.ssim_score * 100).toFixed(2)}%`
-                              : "—"}
-                          </div>
-                        </div>
-                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                          <div className="text-[11px] text-slate-400">Noise Filtered</div>
-                          <div className="mt-1 text-sm font-medium text-white">
-                            {latestCheck.noise_filtered_count}
-                          </div>
-                        </div>
-                      </div>
-
-                      {latestCheck.error_details && (
-                        <div className="rounded-xl border border-rose-500/30 bg-rose-950/40 p-3 text-xs text-rose-200">
-                          <span className="font-semibold">Error details: </span>
-                          {latestCheck.error_details}
-                        </div>
-                      )}
-
-                      <div className="space-y-2">
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                          Change Classifications
-                        </h4>
-                        {latestCheck.change_classifications.length === 0 ? (
-                          <p className="text-xs text-slate-400">
-                            No change classifications recorded on the latest check.
-                          </p>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            {latestCheck.change_classifications.map((cls) => (
-                              <ClassificationBadge key={cls} label={cls} />
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-2">
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                          Semantic DOM Changes ({latestCheck.semantic_changes.length})
-                        </h4>
-                        {latestCheck.semantic_changes.length === 0 ? (
-                          <p className="text-xs text-slate-400">No semantic DOM changes detected.</p>
-                        ) : (
-                          <ul className="space-y-2">
-                            {latestCheck.semantic_changes.map((chg, idx) => (
-                              <li
-                                key={`${chg.change_type}-${idx}`}
-                                className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
-                              >
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <ClassificationBadge label={chg.change_type} />
-                                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] uppercase text-slate-300">
-                                    {chg.severity}
-                                  </span>
-                                  {chg.parent_context && (
-                                    <span className="text-[11px] text-slate-400">
-                                      Context: {chg.parent_context}
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="mt-1.5 text-slate-200">{chg.summary}</p>
-                                {(chg.old_value || chg.new_value) && (
-                                  <div className="mt-1.5 flex flex-wrap gap-3 text-[11px]">
-                                    {chg.old_value && (
-                                      <span className="text-rose-300">Old: {chg.old_value}</span>
-                                    )}
-                                    {chg.new_value && (
-                                      <span className="text-emerald-300">New: {chg.new_value}</span>
-                                    )}
-                                  </div>
-                                )}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-
-                      <div className="space-y-2">
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                          Changed Regions ({latestCheck.changed_regions.length})
-                        </h4>
-                        {latestCheck.changed_regions.length === 0 ? (
-                          <p className="text-xs text-slate-400">No visual changed regions recorded.</p>
-                        ) : (
-                          <div className="grid gap-2 sm:grid-cols-2">
-                            {latestCheck.changed_regions.map((reg, idx) => (
-                              <div
-                                key={`${reg.x}-${reg.y}-${idx}`}
-                                className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
-                              >
-                                <div className="flex items-center justify-between">
-                                  <span className="font-mono text-amber-300">
-                                    [{reg.x}, {reg.y}, {reg.width}×{reg.height}]
-                                  </span>
-                                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
-                                    {reg.region_type}
-                                  </span>
-                                </div>
-                                <div className="mt-1 text-[11px] text-slate-400">
-                                  Area: {reg.area} px² · Diff ratio: {(reg.change_ratio * 100).toFixed(1)}%
-                                </div>
-                                {reg.ocr_text && (
-                                  <div className="mt-1 text-[11px] text-emerald-300">
-                                    OCR: {reg.ocr_text}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {/* Version History View */}
-              {detailTab === "versions" && (
-                <div className="grid gap-6 lg:grid-cols-12">
-                  <div className="space-y-2 lg:col-span-5">
-                    {versions.length === 0 ? (
-                      <p className="py-8 text-center text-sm text-slate-400">
-                        No saved website versions yet.
-                      </p>
-                    ) : (
-                      versions.map((ver) => {
-                        const active = selectedVersionDetail?.version.version_id === ver.version_id;
-                        return (
-                          <button
-                            key={ver.version_id}
-                            type="button"
-                            onClick={() => void handleInspectVersion(ver.version_id)}
-                            className={`w-full rounded-xl border p-3 text-left transition ${
-                              active
-                                ? "border-indigo-500/60 bg-slate-950"
-                                : "border-slate-800 bg-slate-950/50 hover:border-slate-700"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
-                                <Layers className="h-3.5 w-3.5 text-indigo-400" />
-                                Version {ver.version_number}
-                                {ver.is_baseline && (
-                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                    Baseline
-                                  </span>
-                                )}
-                              </span>
-                              <span className="text-[11px] text-slate-400">
-                                {ver.screenshot_width}×{ver.screenshot_height}
-                              </span>
-                            </div>
-                            <p className="mt-1 truncate text-xs text-slate-300">
-                              {ver.page_title || ver.final_url}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-slate-500">
-                              {formatDate(ver.captured_at)}
-                            </p>
-                            {ver.change_classifications.length > 0 && (
-                              <div className="mt-2 flex flex-wrap gap-1">
-                                {ver.change_classifications.map((cls) => (
-                                  <ClassificationBadge key={cls} label={cls} />
-                                ))}
-                              </div>
-                            )}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  <div className="lg:col-span-7">
-                    {loadingVersionDetail ? (
-                      <div className="flex items-center gap-2 py-8 text-xs text-slate-400">
-                        <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-                        Loading version details...
-                      </div>
-                    ) : !selectedVersionDetail ? (
-                      <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-6 text-center text-xs text-slate-400">
-                        Select a version to inspect fingerprints, change summary, and changed regions.
-                      </div>
-                    ) : (
-                      <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                          <span className="text-sm font-semibold text-white">
-                            Version {selectedVersionDetail.version.version_number} Details
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-400">
-                            {selectedVersionDetail.version.version_id}
-                          </span>
-                        </div>
-
-                        <div className="space-y-1 font-mono text-[11px] text-slate-300">
-                          <div>
-                            DOM Content Hash:{" "}
-                            <span className="text-slate-400">
-                              {selectedVersionDetail.version.fingerprints.dom_content_hash}
-                            </span>
-                          </div>
-                          <div>
-                            DOM Structure Hash:{" "}
-                            <span className="text-slate-400">
-                              {selectedVersionDetail.version.fingerprints.dom_structure_hash}
-                            </span>
-                          </div>
-                          <div>
-                            Screenshot pHash:{" "}
-                            <span className="text-slate-400">
-                              {selectedVersionDetail.version.fingerprints.screenshot_phash}
-                            </span>
-                          </div>
-                        </div>
-
-                        {selectedVersionDetail.change_classifications.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {selectedVersionDetail.change_classifications.map((cls) => (
-                              <ClassificationBadge key={cls} label={cls} />
-                            ))}
-                          </div>
-                        )}
-
-                        {selectedVersionDetail.semantic_changes.length > 0 && (
-                          <div className="space-y-1.5">
-                            <div className="font-semibold text-slate-300">Semantic Changes</div>
-                            {selectedVersionDetail.semantic_changes.map((chg, idx) => (
-                              <div
-                                key={`${chg.change_type}-${idx}`}
-                                className="rounded-lg border border-slate-800 bg-slate-900/70 p-2"
-                              >
-                                <span className="font-medium text-indigo-300">
-                                  {chg.change_type}:
-                                </span>{" "}
-                                <span className="text-slate-200">{chg.summary}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="space-y-1">
-                          <div className="font-semibold text-slate-300">Change Summary</div>
-                          <pre className="overflow-auto rounded-lg border border-slate-800 bg-slate-900/80 p-3 text-[11px] text-slate-300">
-                            {JSON.stringify(selectedVersionDetail.change_summary, null, 2)}
-                          </pre>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Before / After Screenshot Comparison */}
-              {detailTab === "compare" && (
-                <div className="space-y-4">
-                  {versions.length === 0 ? (
-                    <p className="py-8 text-center text-sm text-slate-400">
-                      Capture at least one version to view screenshots and before/after comparisons.
-                    </p>
-                  ) : (
-                    <>
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                        <div className="flex flex-wrap items-center gap-3 text-xs">
-                          <label className="flex items-center gap-2 text-slate-300">
-                            Before:
-                            <select
-                              value={beforeVersionId}
-                              onChange={(e) => setBeforeVersionId(e.target.value)}
-                              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
-                            >
-                              {versions.map((ver) => (
-                                <option key={ver.version_id} value={ver.version_id}>
-                                  v{ver.version_number} {ver.is_baseline ? "(Baseline)" : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="flex items-center gap-2 text-slate-300">
-                            After:
-                            <select
-                              value={afterVersionId}
-                              onChange={(e) => setAfterVersionId(e.target.value)}
-                              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
-                            >
-                              {versions.map((ver) => (
-                                <option key={ver.version_id} value={ver.version_id}>
-                                  v{ver.version_number} {ver.is_baseline ? "(Baseline)" : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <label className="inline-flex items-center gap-1.5 text-slate-300">
-                            <input
-                              type="checkbox"
-                              checked={showRegionBoxes}
-                              onChange={(e) => setShowRegionBoxes(e.target.checked)}
-                              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-600"
-                            />
-                            Show changed regions ({activeRegions.length})
-                          </label>
-                          <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
-                            <button
-                              type="button"
-                              onClick={() => setCompareMode("side_by_side")}
-                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
-                                compareMode === "side_by_side"
-                                  ? "bg-indigo-600 text-white"
-                                  : "text-slate-400 hover:text-white"
-                              }`}
-                            >
-                              <Columns2 className="h-3.5 w-3.5" />
-                              Side by Side
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setCompareMode("slider")}
-                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
-                                compareMode === "slider"
-                                  ? "bg-indigo-600 text-white"
-                                  : "text-slate-400 hover:text-white"
-                              }`}
-                            >
-                              <SlidersHorizontal className="h-3.5 w-3.5" />
-                              Slider
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      {beforeVersion && afterVersion && compareMode === "side_by_side" && (
-                        <div className="grid gap-4 lg:grid-cols-2">
-                          <ScreenshotFrame
-                            version={beforeVersion}
-                            label="Before"
-                            regions={activeRegions}
-                            showBoxes={showRegionBoxes}
-                          />
-                          <ScreenshotFrame
-                            version={afterVersion}
-                            label="After"
-                            regions={activeRegions}
-                            showBoxes={showRegionBoxes}
-                          />
-                        </div>
-                      )}
-
-                      {beforeVersion && afterVersion && compareMode === "slider" && (
-                        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-                            <span className="inline-flex items-center gap-1.5">
-                              <GitCompare className="h-4 w-4 text-indigo-400" />
-                              Overlay Split: {sliderPosition}% (Before v{beforeVersion.version_number} /
-                              After v{afterVersion.version_number})
-                            </span>
-                            <input
-                              type="range"
-                              min={0}
-                              max={100}
-                              value={sliderPosition}
-                              onChange={(e) => setSliderPosition(Number(e.target.value))}
-                              className="w-48 accent-indigo-500"
-                            />
-                          </div>
-
-                          {sliderBeforeFailed || sliderAfterFailed ? (
-                            <div className="rounded-lg border border-slate-800 bg-slate-900 p-6 text-center text-xs text-slate-400">
-                              Inline slider preview unavailable until screenshot PNG routes are
-                              served (<span className="font-mono">{afterVersion.screenshot_path}</span>).
-                            </div>
-                          ) : (
-                            <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
-                              <img
-                                src={resolveMonitorScreenshotUrl(afterVersion)}
-                                alt={`After v${afterVersion.version_number}`}
-                                onError={() => setSliderAfterFailed(true)}
-                                className="block w-full object-contain"
-                              />
-                              <div
-                                className="absolute inset-0 overflow-hidden"
-                                style={{ clipPath: `inset(0 ${100 - sliderPosition}% 0 0)` }}
-                              >
-                                <img
-                                  src={resolveMonitorScreenshotUrl(beforeVersion)}
-                                  alt={`Before v${beforeVersion.version_number}`}
-                                  onError={() => setSliderBeforeFailed(true)}
-                                  className="block w-full object-contain"
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-
-              {/* Check History Table */}
-              {detailTab === "checks" && (
-                <div className="space-y-2">
-                  {checks.length === 0 ? (
-                    <p className="py-8 text-center text-sm text-slate-400">
-                      No monitoring checks executed yet.
-                    </p>
-                  ) : (
-                    checks.map((chk) => (
-                      <div
-                        key={chk.check_id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <CheckStatusBadge status={chk.status} />
-                            <span className="text-slate-300">
-                              Tier 1: {chk.tier1_decision || "—"}
-                            </span>
-                            {chk.new_version_number && (
-                              <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
-                                Saved v{chk.new_version_number}
-                              </span>
-                            )}
-                            {chk.change_classifications.map((cls) => (
-                              <ClassificationBadge key={cls} label={cls} />
-                            ))}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            {formatDate(chk.checked_at)} · {chk.duration_seconds}s
-                            {chk.ssim_score != null
-                              ? ` · SSIM ${(chk.ssim_score * 100).toFixed(2)}%`
-                              : ""}
-                            {chk.noise_filtered_count > 0
-                              ? ` · Noise filtered: ${chk.noise_filtered_count}`
-                              : ""}
-                          </div>
-                          {chk.error_details && (
-                            <div className="text-[11px] text-rose-300">{chk.error_details}</div>
-                          )}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-1.5 text-slate-600">
+                  Before:
+                  <select
+                    value={beforeVersionId}
+                    onChange={(e) => setBeforeVersionId(e.target.value)}
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900"
+                  >
+                    {versions.map((v) => (
+                      <option key={v.version_id} value={v.version_id}>
+                        v{v.version_number}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-600">
+                  After:
+                  <select
+                    value={afterVersionId}
+                    onChange={(e) => setAfterVersionId(e.target.value)}
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900"
+                  >
+                    {versions.map((v) => (
+                      <option key={v.version_id} value={v.version_id}>
+                        v{v.version_number}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowRegionBoxes((b) => !b)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-slate-700 hover:bg-slate-50"
+                >
+                  <GitCompare className="h-3.5 w-3.5" />
+                  {showRegionBoxes ? "Hide Region Boxes" : "Show Region Boxes"}
+                </button>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                {beforeVersion && (
+                  <VersionImageFrame
+                    version={beforeVersion}
+                    label="Before"
+                    regions={afterVersion?.changed_regions ?? []}
+                    showBoxes={showRegionBoxes}
+                  />
+                )}
+                {afterVersion && (
+                  <VersionImageFrame
+                    version={afterVersion}
+                    label="After"
+                    regions={afterVersion.changed_regions}
+                    showBoxes={showRegionBoxes}
+                  />
+                )}
+              </div>
             </div>
           )}
         </section>

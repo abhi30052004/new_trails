@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable
 from difflib import SequenceMatcher
@@ -32,6 +33,12 @@ VOLATILE_QUERY_PARAMS: frozenset[str] = frozenset(
         "gclid",
         "fbclid",
         "msclkid",
+        "yclid",
+        "mc_cid",
+        "mc_eid",
+        "_ga",
+        "_gl",
+        "igshid",
         "sessionid",
         "session_id",
         "sid",
@@ -1037,3 +1044,1732 @@ def summarize_classifications(
     if changed_regions and not ordered:
         ordered.append("css_or_visual_changed")
     return ordered
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: DOM Normalizer, Component/Structured/Layout Extractors & Merkle Tree
+# ---------------------------------------------------------------------------
+
+VOID_HTML_TAGS: frozenset[str] = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+AD_NOISE_RE = re.compile(
+    r"(?:^|[\s_-])(?:ad-slot|ad-banner|ad-container|ad-unit|advertisement|advert|adsbygoogle|google_ads|sponsored-ad|doubleclick|taboola|outbrain)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+VOLATILE_ATTR_RE = re.compile(
+    r"^(?:nonce|data-csrf.*|data-session.*|data-token.*|data-nonce.*|data-timestamp.*|data-render-id|data-reactid|data-ad-.*)$",
+    re.IGNORECASE,
+)
+COMP_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pagination", re.compile(r"\b(?:pagination|pager|page-numbers|page-nav)\b", re.IGNORECASE)),
+    ("filters", re.compile(r"\b(?:filters?|facets?|refine|sort-by)\b", re.IGNORECASE)),
+    ("product_grid", re.compile(r"\b(?:product-grid|product-list|products-grid|catalog|catalogue|search-results|collection-grid)\b", re.IGNORECASE)),
+    ("banner", re.compile(r"\b(?:hero|banner|carousel|jumbotron|promo-banner)\b", re.IGNORECASE)),
+    ("sidebar", re.compile(r"\b(?:sidebar|side-rail|complementary)\b", re.IGNORECASE)),
+    ("navigation", re.compile(r"\b(?:navbar|nav-menu|main-nav|navigation|breadcrumbs?|menu)\b", re.IGNORECASE)),
+    ("footer", re.compile(r"\b(?:footer|site-footer|page-footer)\b", re.IGNORECASE)),
+    ("header", re.compile(r"\b(?:header|site-header|topbar|masthead)\b", re.IGNORECASE)),
+)
+CATEGORY_HINT_RE = re.compile(r"\b(?:categor(?:y|ies)|dept|departments?)\b", re.IGNORECASE)
+TAB_HINT_RE = re.compile(r"\b(?:tabs?|tab-item|tab-link|tablist)\b", re.IGNORECASE)
+
+
+def _canonical_sha256(payload: Any) -> str:
+    """Compute deterministic SHA-256 hex digest over canonical JSON."""
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _build_selector_hint(tag: str, attrs: dict[str, str], stable_id: str | None) -> str:
+    """Build a generic, readable CSS selector hint without site-specific hardcoding."""
+    if stable_id:
+        if attrs.get("data-testid") == stable_id:
+            return f"{tag}[data-testid='{stable_id}']"
+        if attrs.get("data-product-id") == stable_id:
+            return f"{tag}[data-product-id='{stable_id}']"
+        if attrs.get("data-sku") == stable_id:
+            return f"{tag}[data-sku='{stable_id}']"
+        if attrs.get("id") == stable_id:
+            return f"#{stable_id}"
+        return f"{tag}[name='{stable_id}']"
+    role = (attrs.get("role") or "").strip().lower()
+    if role:
+        return f"{tag}[role='{role}']"
+    classes = [c for c in (attrs.get("class") or "").split() if c and not VOLATILE_ID_RE.match(c)]
+    if classes:
+        return f"{tag}.{'.'.join(classes[:2])}"
+    return tag
+
+
+def _classify_component_type(tag: str, attrs: dict[str, str]) -> str | None:
+    """Classify an HTML element into one of the 9 major component types generically."""
+    role = (attrs.get("role") or "").strip().lower()
+    hint_blob = " ".join(
+        filter(None, [attrs.get("class"), attrs.get("id"), attrs.get("aria-label"), attrs.get("data-testid")])
+    )
+
+    if tag == "footer" or role == "contentinfo":
+        return "footer"
+    if tag == "header":
+        return "header"
+    if tag == "nav" or role == "navigation":
+        if COMP_TOKEN_PATTERNS[0][1].search(hint_blob):
+            return "pagination"
+        return "navigation"
+    if tag == "aside" or role == "complementary":
+        if COMP_TOKEN_PATTERNS[1][1].search(hint_blob):
+            return "filters"
+        return "sidebar"
+    if role == "banner":
+        return "header" if "header" in hint_blob.lower() else "banner"
+
+    for comp_type, pattern in COMP_TOKEN_PATTERNS:
+        if pattern.search(hint_blob):
+            return comp_type
+
+    if tag in {"main", "section", "article"} or role == "main":
+        is_card_item = bool(
+            attrs.get("data-product-id")
+            or attrs.get("data-sku")
+            or attrs.get("data-item-id")
+            or CARD_HINT_RE.search(attrs.get("class") or "")
+        )
+        if tag in {"article", "section"} and is_card_item:
+            return None
+        return "main_section"
+    return None
+
+
+class _Phase3DOMParser(HTMLParser):
+    """Single-pass DOM normalizer + component and structured entity extractor."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._noise_tags: list[str] = []
+        self._node_stack: list[dict[str, Any]] = []
+        self._component_stack: list[dict[str, Any]] = []
+        self._form_stack: list[dict[str, Any]] = []
+
+        self.normalized_tokens: list[str] = []
+        self.components: list[dict[str, Any]] = []
+        self.entities: dict[str, list[dict[str, Any]]] = {
+            "products": [],
+            "prices": [],
+            "images": [],
+            "buttons": [],
+            "links": [],
+            "tabs": [],
+            "forms": [],
+            "categories": [],
+            "filters": [],
+            "pagination": [],
+        }
+        self._component_text_chunks: dict[str, list[str]] = {}
+        self._comp_seq = 0
+        self._entity_seq = 0
+        self._fallback_component_id = "main_section:root"
+        self._seen_product_nodes: set[int] = set()
+
+    def _ensure_component(self) -> dict[str, Any]:
+        if self._component_stack:
+            return self._component_stack[-1]
+        for comp in self.components:
+            if comp["component_id"] == self._fallback_component_id:
+                return comp
+        root_comp = {
+            "component_id": self._fallback_component_id,
+            "component_type": "main_section",
+            "label": "main_content",
+            "tag": "body",
+            "selector_hint": "body",
+            "order_index": 0,
+            "parent_component_id": None,
+            "entity_count": 0,
+        }
+        self.components.insert(0, root_comp)
+        self._component_text_chunks.setdefault(self._fallback_component_id, [])
+        return root_comp
+
+    def _next_entity_id(self, prefix: str) -> str:
+        self._entity_seq += 1
+        return f"{prefix}:{self._entity_seq}"
+
+    @staticmethod
+    def _is_ad_noise(tag: str, attrs: dict[str, str]) -> bool:
+        if tag == "ins" and "adsbygoogle" in (attrs.get("class") or "").lower():
+            return True
+        blob = " ".join(
+            filter(None, [attrs.get("id"), attrs.get("class"), attrs.get("aria-label"), attrs.get("data-testid")])
+        )
+        return bool(blob and AD_NOISE_RE.search(blob))
+
+    @staticmethod
+    def _clean_attrs(attrs: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for k, v in sorted(attrs.items()):
+            kl = k.lower()
+            if VOLATILE_ATTR_RE.match(kl) or kl.startswith("on"):
+                continue
+            val = (v or "").strip()
+            if kl == "id" and is_volatile_id(val):
+                continue
+            if kl in {"href", "src", "action"}:
+                val = normalize_url(val) or val
+            elif kl == "data-src":
+                val = normalize_url(val) or val
+            else:
+                val = normalize_text(val)
+            if val or kl in {"disabled", "checked", "selected", "required"}:
+                cleaned[kl] = val
+        return cleaned
+
+    def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+
+        if tag in IGNORED_TAGS or tag == "svg":
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if self._noise_tags:
+            if tag not in VOID_HTML_TAGS:
+                self._noise_tags.append(tag)
+            return
+
+        raw_attrs = {k.lower(): (v or "") for k, v in attrs_list}
+        if self._is_ad_noise(tag, raw_attrs):
+            if tag not in VOID_HTML_TAGS:
+                self._noise_tags.append(tag)
+            return
+
+        cleaned_attrs = self._clean_attrs(raw_attrs)
+        stable_id = _SemanticHTMLParser._extract_stable_id(raw_attrs)
+        selector_hint = _build_selector_hint(tag, raw_attrs, stable_id)
+        attr_str = "".join(f' {k}="{v}"' for k, v in cleaned_attrs.items())
+        self.normalized_tokens.append(f"<{tag}{attr_str}>")
+
+        # Component detection
+        comp_type = _classify_component_type(tag, raw_attrs)
+        pushed_component = False
+        if comp_type is not None:
+            self._comp_seq += 1
+            parent_comp_id = self._component_stack[-1]["component_id"] if self._component_stack else None
+            label = normalize_text(
+                raw_attrs.get("aria-label") or stable_id or comp_type
+            ) or comp_type
+            comp_id = f"{comp_type}:{stable_id or self._comp_seq}"
+            if any(c["component_id"] == comp_id for c in self.components):
+                comp_id = f"{comp_type}:{self._comp_seq}"
+            comp_obj = {
+                "component_id": comp_id,
+                "component_type": comp_type,
+                "label": label,
+                "tag": tag,
+                "selector_hint": selector_hint,
+                "order_index": self._comp_seq,
+                "parent_component_id": parent_comp_id,
+                "entity_count": 0,
+            }
+            self.components.append(comp_obj)
+            self._component_text_chunks.setdefault(comp_id, [])
+            self._component_stack.append(comp_obj)
+            pushed_component = True
+
+        active_comp = self._ensure_component()
+
+        pushed_form = False
+        if tag == "form":
+            form_obj = {
+                "entity_id": self._next_entity_id("form"),
+                "component_id": active_comp["component_id"],
+                "component_type": active_comp["component_type"],
+                "action": normalize_url(raw_attrs.get("action")) or raw_attrs.get("action") or "",
+                "method": (raw_attrs.get("method") or "get").lower(),
+                "selector_hint": selector_hint,
+                "fields": [],
+            }
+            self.entities["forms"].append(form_obj)
+            active_comp["entity_count"] += 1
+            self._form_stack.append(form_obj)
+            pushed_form = True
+
+        if tag in {"input", "select", "textarea"} and self._form_stack:
+            self._form_stack[-1]["fields"].append(
+                {
+                    "tag": tag,
+                    "type": (raw_attrs.get("type") or ("select" if tag == "select" else "text")).lower(),
+                    "name": raw_attrs.get("name") or stable_id or "",
+                }
+            )
+
+        node = {
+            "tag": tag,
+            "raw_attrs": raw_attrs,
+            "cleaned_attrs": cleaned_attrs,
+            "stable_id": stable_id,
+            "selector_hint": selector_hint,
+            "component": active_comp,
+            "pushed_component": pushed_component,
+            "pushed_form": pushed_form,
+            "text_parts": [],
+            "child_links": [],
+            "child_images": [],
+            "select_options": [],
+            "in_category_ctx": bool(
+                CATEGORY_HINT_RE.search(
+                    " ".join(filter(None, [raw_attrs.get("class"), raw_attrs.get("id"), raw_attrs.get("aria-label")]))
+                )
+            )
+            or any(n.get("in_category_ctx") for n in self._node_stack),
+        }
+
+        href = normalize_url(raw_attrs.get("href"))
+        src = normalize_url(raw_attrs.get("src") or raw_attrs.get("data-src"))
+        for ancestor in reversed(self._node_stack):
+            if href and href not in ancestor["child_links"]:
+                ancestor["child_links"].append(href)
+            if src and src not in ancestor["child_images"]:
+                ancestor["child_images"].append(src)
+
+        if tag == "option" and self._node_stack and self._node_stack[-1]["tag"] == "select":
+            node["option_parent"] = self._node_stack[-1]
+
+        self._node_stack.append(node)
+        if tag in VOID_HTML_TAGS:
+            self._finalize_node(is_void=True)
+
+    def handle_startendtag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs_list)
+        if tag.lower() not in VOID_HTML_TAGS and tag.lower() not in IGNORED_TAGS and tag.lower() != "svg":
+            self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or self._noise_tags:
+            return
+        cleaned = normalize_text(data)
+        if not cleaned:
+            return
+        self.normalized_tokens.append(cleaned)
+        active_comp = self._ensure_component()
+        self._component_text_chunks.setdefault(active_comp["component_id"], []).append(cleaned)
+        for node in self._node_stack:
+            node["text_parts"].append(cleaned)
+
+    def _add_entity(self, bucket: str, entity: dict[str, Any], comp: dict[str, Any]) -> None:
+        self.entities[bucket].append(entity)
+        comp["entity_count"] += 1
+
+    def _finalize_node(self, *, is_void: bool = False) -> None:
+        if not self._node_stack:
+            return
+        node = self._node_stack.pop()
+        tag = node["tag"]
+        if not is_void:
+            self.normalized_tokens.append(f"</{tag}>")
+
+        attrs = node["raw_attrs"]
+        comp = node["component"]
+        comp_id = comp["component_id"]
+        comp_type = comp["component_type"]
+        selector_hint = node["selector_hint"]
+        stable_id = node["stable_id"]
+        text = normalize_text(" ".join(node["text_parts"]))
+        aria_label = normalize_text(attrs.get("aria-label"))
+        label_text = text or aria_label
+
+        if tag == "option" and "option_parent" in node and text:
+            node["option_parent"]["select_options"].append(text)
+
+        role = (attrs.get("role") or "").strip().lower()
+        classes = attrs.get("class") or ""
+        input_type = (attrs.get("type") or "").strip().lower()
+        rel = (attrs.get("rel") or "").strip().lower()
+
+        # Images
+        if tag == "img":
+            src = normalize_url(attrs.get("src") or attrs.get("data-src"))
+            alt = normalize_text(attrs.get("alt"))
+            if src or alt:
+                self._add_entity(
+                    "images",
+                    {
+                        "entity_id": self._next_entity_id("img"),
+                        "component_id": comp_id,
+                        "component_type": comp_type,
+                        "src": src,
+                        "alt": alt,
+                        "stable_id": stable_id,
+                        "selector_hint": selector_hint,
+                    },
+                    comp,
+                )
+
+        # Buttons
+        if tag == "button" or role == "button" or (tag == "input" and input_type in {"button", "submit", "reset"}):
+            btn_text = label_text or normalize_text(attrs.get("value"))
+            if btn_text or stable_id:
+                self._add_entity(
+                    "buttons",
+                    {
+                        "entity_id": self._next_entity_id("btn"),
+                        "component_id": comp_id,
+                        "component_type": comp_type,
+                        "text": btn_text,
+                        "disabled": "disabled" in attrs or attrs.get("aria-disabled", "").lower() == "true",
+                        "stable_id": stable_id,
+                        "selector_hint": selector_hint,
+                    },
+                    comp,
+                )
+
+        # Links
+        if tag == "a" and attrs.get("href"):
+            href = normalize_url(attrs.get("href"))
+            if href:
+                self._add_entity(
+                    "links",
+                    {
+                        "entity_id": self._next_entity_id("link"),
+                        "component_id": comp_id,
+                        "component_type": comp_type,
+                        "text": label_text,
+                        "href": href,
+                        "stable_id": stable_id,
+                        "selector_hint": selector_hint,
+                    },
+                    comp,
+                )
+                if node["in_category_ctx"]:
+                    self._add_entity(
+                        "categories",
+                        {
+                            "entity_id": self._next_entity_id("cat"),
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "name": label_text or href,
+                            "href": href,
+                            "stable_id": stable_id,
+                            "selector_hint": selector_hint,
+                        },
+                        comp,
+                    )
+
+        # Tabs
+        if role == "tab" or attrs.get("data-toggle", "").lower() == "tab" or TAB_HINT_RE.search(classes):
+            if label_text or stable_id:
+                self._add_entity(
+                    "tabs",
+                    {
+                        "entity_id": self._next_entity_id("tab"),
+                        "component_id": comp_id,
+                        "component_type": comp_type,
+                        "text": label_text,
+                        "selected": attrs.get("aria-selected", "").lower() == "true" or "active" in classes.lower(),
+                        "stable_id": stable_id,
+                        "selector_hint": selector_hint,
+                    },
+                    comp,
+                )
+
+        # Filters
+        is_filter_control = (
+            tag == "select"
+            or (tag == "input" and input_type in {"checkbox", "radio", "range"})
+            or (
+                comp_type == "filters"
+                and (tag in {"button", "a"} or role == "button")
+                and bool(label_text)
+            )
+            or (
+                COMP_TOKEN_PATTERNS[1][1].search(f"{classes} {attrs.get('name') or ''} {aria_label}")
+                and tag in {"select", "input", "button", "a"}
+            )
+        )
+        if is_filter_control:
+            self._add_entity(
+                "filters",
+                {
+                    "entity_id": self._next_entity_id("filter"),
+                    "component_id": comp_id,
+                    "component_type": comp_type,
+                    "label": label_text or normalize_text(attrs.get("name")),
+                    "control_type": tag if tag == "select" else (input_type or tag),
+                    "name": attrs.get("name") or "",
+                    "value": attrs.get("value") or "",
+                    "checked": "checked" in attrs,
+                    "options": node["select_options"][:30],
+                    "stable_id": stable_id,
+                    "selector_hint": selector_hint,
+                },
+                comp,
+            )
+
+        # Pagination
+        is_pagination_control = (
+            rel in {"next", "prev", "previous"}
+            or "next page" in aria_label.lower()
+            or "previous page" in aria_label.lower()
+            or (comp_type == "pagination" and (tag in {"a", "button"} or role == "button") and bool(label_text))
+        )
+        if is_pagination_control:
+            self._add_entity(
+                "pagination",
+                {
+                    "entity_id": self._next_entity_id("page"),
+                    "component_id": comp_id,
+                    "component_type": comp_type,
+                    "label": label_text,
+                    "href": normalize_url(attrs.get("href")),
+                    "active": attrs.get("aria-current", "").lower() == "page" or "active" in classes.lower(),
+                    "stable_id": stable_id,
+                    "selector_hint": selector_hint,
+                },
+                comp,
+            )
+
+        # Prices
+        is_price_node = (
+            "price" in classes.lower()
+            or "price" in (attrs.get("data-testid") or "").lower()
+            or attrs.get("itemprop", "").lower() == "price"
+        )
+        if is_price_node and text:
+            prices = extract_prices(text)
+            if prices or text:
+                self._add_entity(
+                    "prices",
+                    {
+                        "entity_id": self._next_entity_id("price"),
+                        "component_id": comp_id,
+                        "component_type": comp_type,
+                        "values": prices or [text],
+                        "raw_text": text[:120],
+                        "stable_id": stable_id,
+                        "selector_hint": selector_hint,
+                    },
+                    comp,
+                )
+
+        # Products
+        is_product = bool(
+            attrs.get("data-product-id")
+            or attrs.get("data-sku")
+            or attrs.get("data-item-id")
+            or (tag in {"article", "div", "li", "section"} and CARD_HINT_RE.search(classes))
+        )
+        if is_product and (text or node["child_links"] or node["child_images"]):
+            prices = extract_prices(text)
+            self._add_entity(
+                "products",
+                {
+                    "entity_id": self._next_entity_id("prod"),
+                    "component_id": comp_id,
+                    "component_type": comp_type,
+                    "title": text[:140],
+                    "prices": prices,
+                    "url": node["child_links"][0] if node["child_links"] else None,
+                    "image_url": node["child_images"][0] if node["child_images"] else None,
+                    "stable_id": stable_id,
+                    "selector_hint": selector_hint,
+                    "text": text[:400],
+                },
+                comp,
+            )
+
+        if node["pushed_form"] and self._form_stack:
+            self._form_stack.pop()
+        if node["pushed_component"] and self._component_stack:
+            self._component_stack.pop()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in IGNORED_TAGS or tag == "svg":
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if self._noise_tags:
+            if tag in VOID_HTML_TAGS:
+                return
+            while self._noise_tags:
+                if self._noise_tags.pop() == tag:
+                    break
+            return
+        if tag in VOID_HTML_TAGS:
+            return
+        while self._node_stack:
+            top_tag = self._node_stack[-1]["tag"]
+            self._finalize_node()
+            if top_tag == tag:
+                break
+
+
+def _promote_inferred_components(parser: _Phase3DOMParser) -> None:
+    """Refine generic component types based on extracted child entities (layout-agnostic)."""
+    products_by_comp: dict[str, int] = {}
+    filters_by_comp: dict[str, int] = {}
+    pagination_by_comp: dict[str, int] = {}
+    for item in parser.entities["products"]:
+        products_by_comp[item["component_id"]] = products_by_comp.get(item["component_id"], 0) + 1
+    for item in parser.entities["filters"]:
+        filters_by_comp[item["component_id"]] = filters_by_comp.get(item["component_id"], 0) + 1
+    for item in parser.entities["pagination"]:
+        pagination_by_comp[item["component_id"]] = pagination_by_comp.get(item["component_id"], 0) + 1
+
+    reclassified: dict[str, str] = {}
+    for comp in parser.components:
+        cid = comp["component_id"]
+        if comp["component_type"] == "main_section" and products_by_comp.get(cid, 0) >= 2:
+            comp["component_type"] = "product_grid"
+            reclassified[cid] = "product_grid"
+        elif comp["component_type"] in {"sidebar", "main_section"} and filters_by_comp.get(cid, 0) >= 2:
+            comp["component_type"] = "filters"
+            reclassified[cid] = "filters"
+        elif comp["component_type"] == "navigation" and pagination_by_comp.get(cid, 0) >= 2:
+            comp["component_type"] = "pagination"
+            reclassified[cid] = "pagination"
+
+    if reclassified:
+        for bucket in parser.entities.values():
+            for entity in bucket:
+                new_type = reclassified.get(entity["component_id"])
+                if new_type:
+                    entity["component_type"] = new_type
+
+
+def extract_layout_metadata(
+    components: list[dict[str, Any]],
+    entities: dict[str, list[dict[str, Any]]],
+    live_elements: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Combine live Playwright bounding boxes/visibility with extracted components and entities."""
+    if not live_elements:
+        return []
+
+    comp_lookup: dict[str, str] = {}
+    for comp in components:
+        comp_lookup[comp["selector_hint"]] = comp["component_id"]
+        comp_lookup[comp["label"].lower()] = comp["component_id"]
+
+    layout_items: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int, int, int]] = set()
+    for el in live_elements:
+        bbox = el.get("bbox")
+        if not (isinstance(bbox, list) and len(bbox) == 4):
+            continue
+        x, y, w, h = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+        selector = str(el.get("selector") or el.get("tag") or "element")
+        dedup_key = (selector, x, y, w, h)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        raw_parent = str(el.get("parent_component") or "")
+        parent_comp = comp_lookup.get(raw_parent) or comp_lookup.get(raw_parent.lower()) or (
+            raw_parent or "main_section:root"
+        )
+        layout_items.append(
+            {
+                "selector": selector,
+                "stable_id": el.get("stable_id") or None,
+                "element_type": str(el.get("element_type") or el.get("kind") or el.get("tag") or "element"),
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+                "visible": bool(el.get("visible", w > 0 and h > 0)),
+                "parent_component": parent_comp,
+            }
+        )
+    return layout_items
+
+
+def build_merkle_tree(
+    *,
+    page_title: str,
+    components: list[dict[str, Any]],
+    entities: dict[str, list[dict[str, Any]]],
+    component_text_chunks: dict[str, list[str]],
+) -> tuple[str, dict[str, str], list[dict[str, str]]]:
+    """Build hierarchical element -> component/section -> page Merkle hashes."""
+    element_hashes: list[dict[str, str]] = []
+    hashes_by_component: dict[str, list[dict[str, str]]] = {
+        comp["component_id"]: [] for comp in components
+    }
+
+    for entity_type in sorted(entities.keys()):
+        for entity in entities[entity_type]:
+            cid = str(entity.get("component_id") or "main_section:root")
+            canonical_entity = {k: v for k, v in entity.items() if k != "entity_id"}
+            ehash = _canonical_sha256({"entity_type": entity_type, "data": canonical_entity})
+            entry = {
+                "element_id": str(entity["entity_id"]),
+                "component_id": cid,
+                "element_type": entity_type,
+                "hash": ehash,
+            }
+            element_hashes.append(entry)
+            hashes_by_component.setdefault(cid, []).append(entry)
+
+    section_hashes: dict[str, str] = {}
+    section_nodes: list[dict[str, Any]] = []
+    for comp in components:
+        cid = comp["component_id"]
+        child_entries = hashes_by_component.get(cid, [])
+        text_sig = normalize_text(" ".join(component_text_chunks.get(cid, [])))
+        section_hash = _canonical_sha256(
+            {
+                "component_id": cid,
+                "component_type": comp["component_type"],
+                "tag": comp["tag"],
+                "label": comp["label"],
+                "text": text_sig,
+                "children": [c["hash"] for c in child_entries],
+            }
+        )
+        section_hashes[cid] = section_hash
+        comp["section_hash"] = section_hash
+        section_nodes.append(
+            {
+                "component_id": cid,
+                "component_type": comp["component_type"],
+                "hash": section_hash,
+            }
+        )
+
+    page_hash = _canonical_sha256(
+        {
+            "page_title": normalize_text(page_title),
+            "sections": section_nodes,
+        }
+    )
+    return page_hash, section_hashes, element_hashes
+
+
+def process_dom_snapshot(
+    html: str,
+    *,
+    url: str = "",
+    page_title: str = "",
+    live_elements: list[dict[str, Any]] | None = None,
+    viewport_width: int = 1440,
+    viewport_height: int = 900,
+) -> dict[str, Any]:
+    """Run Phase 3 pipeline: normalize DOM, extract components/entities/layout, build Merkle hashes."""
+    parser = _Phase3DOMParser()
+    parser.feed(html or "")
+    parser.close()
+    _promote_inferred_components(parser)
+
+    normalized_dom = " ".join(parser.normalized_tokens)
+    layout_metadata = extract_layout_metadata(parser.components, parser.entities, live_elements)
+    page_hash, section_hashes, element_hashes = build_merkle_tree(
+        page_title=page_title,
+        components=parser.components,
+        entities=parser.entities,
+        component_text_chunks=parser._component_text_chunks,
+    )
+
+    legacy_snapshot = extract_dom_snapshot(
+        html,
+        url=url,
+        page_title=page_title,
+        live_elements=live_elements,
+    )
+    dom_content_hash, dom_structure_hash = compute_dom_fingerprints(legacy_snapshot)
+
+    return {
+        "url": normalize_url(url) or url,
+        "page_title": normalize_text(page_title),
+        "viewport": {"width": viewport_width, "height": viewport_height},
+        "normalized_dom": normalized_dom,
+        "components": parser.components,
+        "entities": parser.entities,
+        "layout": layout_metadata,
+        "page_hash": page_hash,
+        "dom_content_hash": dom_content_hash,
+        "dom_structure_hash": dom_structure_hash,
+        "section_hashes": section_hashes,
+        "element_hashes": element_hashes,
+        "legacy_snapshot": legacy_snapshot,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Merkle Hash Comparison, Entity/Layout Diffing & Severity Classifier
+# ---------------------------------------------------------------------------
+
+AVAILABILITY_OUT_OF_STOCK_RE = re.compile(
+    r"\b(?:out\s+of\s+stock|sold\s+out|currently\s+unavailable|unavailable|discontinued|backorder(?:ed)?)\b",
+    re.IGNORECASE,
+)
+AVAILABILITY_IN_STOCK_RE = re.compile(
+    r"\b(?:in\s+stock|available\s+now|ready\s+to\s+ship|add\s+to\s+(?:cart|bag|basket)|buy\s+now)\b",
+    re.IGNORECASE,
+)
+
+SEVERITY_RANK: dict[str, int] = {
+    "minor": 1,
+    "moderate": 2,
+    "major": 3,
+    "critical": 4,
+}
+
+DEFAULT_SEVERITY_RULES: dict[str, str] = {
+    "navigation_broken": "critical",
+    "functionality_broken": "critical",
+    "product_removed": "major",
+    "section_changed": "major",
+    "major_layout_shift": "major",
+    "product_price_changed": "moderate",
+    "product_availability_changed": "moderate",
+    "product_added": "moderate",
+    "product_modified": "moderate",
+    "catalog_or_interactive_changed": "moderate",
+    "layout_changed": "moderate",
+    "minor_content_change": "minor",
+}
+
+
+def _snap_attr(snapshot: Any, key: str, default: Any = None) -> Any:
+    if isinstance(snapshot, dict):
+        return snapshot.get(key, default)
+    return getattr(snapshot, key, default)
+
+
+def _extract_availability(text: str) -> str | None:
+    if not text:
+        return None
+    if AVAILABILITY_OUT_OF_STOCK_RE.search(text):
+        return "out_of_stock"
+    if AVAILABILITY_IN_STOCK_RE.search(text):
+        return "in_stock"
+    return None
+
+
+def compare_merkle_hashes(previous_snapshot: Any, current_snapshot: Any) -> dict[str, Any]:
+    """Compare Merkle tree hashes (page -> section -> element) without scanning unchanged sections."""
+    prev_page = str(_snap_attr(previous_snapshot, "page_hash", "") or "")
+    curr_page = str(_snap_attr(current_snapshot, "page_hash", "") or "")
+    if prev_page == curr_page:
+        return {
+            "page_changed": False,
+            "previous_page_hash": prev_page,
+            "current_page_hash": curr_page,
+            "added_sections": [],
+            "removed_sections": [],
+            "changed_sections": [],
+            "affected_sections": [],
+            "added_elements": [],
+            "removed_elements": [],
+            "modified_elements": [],
+        }
+
+    prev_sections: dict[str, str] = dict(_snap_attr(previous_snapshot, "section_hashes", {}) or {})
+    curr_sections: dict[str, str] = dict(_snap_attr(current_snapshot, "section_hashes", {}) or {})
+
+    prev_keys = set(prev_sections.keys())
+    curr_keys = set(curr_sections.keys())
+    added_sections = sorted(curr_keys - prev_keys)
+    removed_sections = sorted(prev_keys - curr_keys)
+    changed_sections = sorted(
+        cid for cid in (prev_keys & curr_keys) if prev_sections[cid] != curr_sections[cid]
+    )
+    affected = set(added_sections) | set(removed_sections) | set(changed_sections)
+
+    prev_elems = [
+        e for e in (_snap_attr(previous_snapshot, "element_hashes", []) or [])
+        if str(e.get("component_id") or "") in affected
+    ]
+    curr_elems = [
+        e for e in (_snap_attr(current_snapshot, "element_hashes", []) or [])
+        if str(e.get("component_id") or "") in affected
+    ]
+
+    prev_by_id = {str(e.get("element_id")): e for e in prev_elems}
+    curr_by_id = {str(e.get("element_id")): e for e in curr_elems}
+    prev_hash_counts: dict[tuple[str, str, str], int] = {}
+    for e in prev_elems:
+        sig = (str(e.get("component_id")), str(e.get("element_type")), str(e.get("hash")))
+        prev_hash_counts[sig] = prev_hash_counts.get(sig, 0) + 1
+
+    curr_hash_counts: dict[tuple[str, str, str], int] = {}
+    for e in curr_elems:
+        sig = (str(e.get("component_id")), str(e.get("element_type")), str(e.get("hash")))
+        curr_hash_counts[sig] = curr_hash_counts.get(sig, 0) + 1
+
+    added_elements: list[dict[str, str]] = []
+    removed_elements: list[dict[str, str]] = []
+    modified_elements: list[dict[str, Any]] = []
+
+    for eid, ce in curr_by_id.items():
+        pe = prev_by_id.get(eid)
+        sig = (str(ce.get("component_id")), str(ce.get("element_type")), str(ce.get("hash")))
+        if pe is not None:
+            if pe.get("hash") != ce.get("hash"):
+                modified_elements.append(
+                    {
+                        "element_id": eid,
+                        "component_id": str(ce.get("component_id")),
+                        "element_type": str(ce.get("element_type")),
+                        "previous_hash": str(pe.get("hash")),
+                        "current_hash": str(ce.get("hash")),
+                    }
+                )
+        elif sig not in prev_hash_counts:
+            added_elements.append(ce)
+
+    for eid, pe in prev_by_id.items():
+        sig = (str(pe.get("component_id")), str(pe.get("element_type")), str(pe.get("hash")))
+        if eid not in curr_by_id and sig not in curr_hash_counts:
+            removed_elements.append(pe)
+
+    return {
+        "page_changed": True,
+        "previous_page_hash": prev_page,
+        "current_page_hash": curr_page,
+        "added_sections": added_sections,
+        "removed_sections": removed_sections,
+        "changed_sections": changed_sections,
+        "affected_sections": sorted(affected),
+        "added_elements": added_elements,
+        "removed_elements": removed_elements,
+        "modified_elements": modified_elements,
+    }
+
+
+def _entity_identity_keys(bucket: str, entity: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Return (primary_stable_key, secondary_url_or_selector, label_key) for entity matching."""
+    cid = str(entity.get("component_id") or "")
+    sid = entity.get("stable_id")
+    primary = f"{cid}::sid::{sid}" if sid else None
+    url_ref = entity.get("url") or entity.get("href") or entity.get("src") or entity.get("action")
+    selector = entity.get("selector_hint")
+    secondary = f"{cid}::ref::{url_ref}" if url_ref else (f"{cid}::sel::{selector}" if selector else None)
+    label = (
+        entity.get("title")
+        or entity.get("name")
+        or entity.get("text")
+        or entity.get("label")
+        or entity.get("raw_text")
+        or ""
+    )
+    label_key = f"{cid}::lbl::{str(label)[:80]}" if label else None
+    return primary, secondary, label_key
+
+
+def _entity_summary_value(bucket: str, entity: dict[str, Any]) -> dict[str, Any]:
+    """Extract concise before/after summary fields for an entity."""
+    if bucket == "products":
+        return {
+            "title": entity.get("title"),
+            "prices": entity.get("prices"),
+            "image_url": entity.get("image_url"),
+            "url": entity.get("url"),
+            "availability": _extract_availability(str(entity.get("text") or "")),
+        }
+    if bucket == "prices":
+        return {"values": entity.get("values"), "raw_text": entity.get("raw_text")}
+    if bucket in {"links", "categories", "pagination"}:
+        return {
+            "text": entity.get("text") or entity.get("name") or entity.get("label"),
+            "href": entity.get("href"),
+        }
+    if bucket == "images":
+        return {"src": entity.get("src"), "alt": entity.get("alt")}
+    if bucket == "filters":
+        return {
+            "label": entity.get("label"),
+            "control_type": entity.get("control_type"),
+            "checked": entity.get("checked"),
+            "options": entity.get("options"),
+        }
+    if bucket == "forms":
+        return {"action": entity.get("action"), "method": entity.get("method"), "fields": entity.get("fields")}
+    return {
+        "text": entity.get("text") or entity.get("label") or entity.get("name"),
+        "disabled": entity.get("disabled"),
+        "selected": entity.get("selected"),
+    }
+
+
+def _match_bucket_entities(
+    bucket: str,
+    old_list: list[dict[str, Any]],
+    new_list: list[dict[str, Any]],
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Match entities between snapshots using stable IDs, URLs/selectors, and labels."""
+    matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+
+    old_keys = [_entity_identity_keys(bucket, item) for item in old_list]
+    new_keys = [_entity_identity_keys(bucket, item) for item in new_list]
+
+    # Pass 1: primary stable ID, Pass 2: URL/selector ref, Pass 3: label match, Pass 4: singleton selector
+    for key_idx in (0, 1, 2):
+        lookup: dict[str, list[int]] = {}
+        for ni, keys in enumerate(new_keys):
+            if ni in used_new or not keys[key_idx]:
+                continue
+            lookup.setdefault(str(keys[key_idx]), []).append(ni)
+        for oi, keys in enumerate(old_keys):
+            if oi in used_old or not keys[key_idx]:
+                continue
+            candidates = lookup.get(str(keys[key_idx]))
+            if candidates:
+                ni = candidates.pop(0)
+                used_old.add(oi)
+                used_new.add(ni)
+                matched_pairs.append((old_list[oi], new_list[ni]))
+
+    # Pass 4: fallback matching by (component_id, selector_hint) for remaining singletons
+    rem_old = [oi for oi in range(len(old_list)) if oi not in used_old]
+    rem_new = [ni for ni in range(len(new_list)) if ni not in used_new]
+    if rem_old and rem_new:
+        new_by_sel: dict[tuple[str, str], list[int]] = {}
+        for ni in rem_new:
+            sel_key = (str(new_list[ni].get("component_id") or ""), str(new_list[ni].get("selector_hint") or ""))
+            new_by_sel.setdefault(sel_key, []).append(ni)
+        for oi in rem_old:
+            sel_key = (str(old_list[oi].get("component_id") or ""), str(old_list[oi].get("selector_hint") or ""))
+            cands = new_by_sel.get(sel_key)
+            if cands and len(cands) == 1:
+                ni = cands.pop(0)
+                used_old.add(oi)
+                used_new.add(ni)
+                matched_pairs.append((old_list[oi], new_list[ni]))
+
+    removed = [old_list[i] for i in range(len(old_list)) if i not in used_old]
+    added = [new_list[i] for i in range(len(new_list)) if i not in used_new]
+    return matched_pairs, removed, added
+
+
+def compare_structured_entities(
+    previous_snapshot: Any,
+    current_snapshot: Any,
+    *,
+    target_sections: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Compare structured entities across changed sections to detect added, removed, and modified items."""
+    if target_sections is not None and not target_sections:
+        return []
+
+    prev_entities: dict[str, list[dict[str, Any]]] = dict(_snap_attr(previous_snapshot, "entities", {}) or {})
+    curr_entities: dict[str, list[dict[str, Any]]] = dict(_snap_attr(current_snapshot, "entities", {}) or {})
+    all_buckets = sorted(set(prev_entities.keys()) | set(curr_entities.keys()))
+    changes: list[dict[str, Any]] = []
+
+    for bucket in all_buckets:
+        old_items = [
+            item for item in (prev_entities.get(bucket) or [])
+            if target_sections is None or str(item.get("component_id") or "") in target_sections
+        ]
+        new_items = [
+            item for item in (curr_entities.get(bucket) or [])
+            if target_sections is None or str(item.get("component_id") or "") in target_sections
+        ]
+        if not old_items and not new_items:
+            continue
+
+        matched, removed, added = _match_bucket_entities(bucket, old_items, new_items)
+
+        for item in removed:
+            changes.append(
+                {
+                    "entity_type": bucket,
+                    "change_kind": "removed",
+                    "change_field": bucket,
+                    "component_id": str(item.get("component_id") or "main_section:root"),
+                    "component_type": str(item.get("component_type") or "main_section"),
+                    "entity_key": str(
+                        item.get("stable_id")
+                        or item.get("title")
+                        or item.get("text")
+                        or item.get("href")
+                        or item.get("selector_hint")
+                        or bucket
+                    ),
+                    "before": _entity_summary_value(bucket, item),
+                    "after": None,
+                }
+            )
+
+        for item in added:
+            changes.append(
+                {
+                    "entity_type": bucket,
+                    "change_kind": "added",
+                    "change_field": bucket,
+                    "component_id": str(item.get("component_id") or "main_section:root"),
+                    "component_type": str(item.get("component_type") or "main_section"),
+                    "entity_key": str(
+                        item.get("stable_id")
+                        or item.get("title")
+                        or item.get("text")
+                        or item.get("href")
+                        or item.get("selector_hint")
+                        or bucket
+                    ),
+                    "before": None,
+                    "after": _entity_summary_value(bucket, item),
+                }
+            )
+
+        for old_item, new_item in matched:
+            comp_id = str(new_item.get("component_id") or old_item.get("component_id") or "main_section:root")
+            comp_type = str(new_item.get("component_type") or old_item.get("component_type") or "main_section")
+            ekey = str(
+                new_item.get("stable_id")
+                or new_item.get("title")
+                or new_item.get("text")
+                or new_item.get("href")
+                or new_item.get("selector_hint")
+                or bucket
+            )
+
+            if bucket == "products":
+                old_prices = old_item.get("prices") or []
+                new_prices = new_item.get("prices") or []
+                if old_prices != new_prices:
+                    changes.append(
+                        {
+                            "entity_type": "products",
+                            "change_kind": "modified",
+                            "change_field": "product_price",
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "entity_key": ekey,
+                            "before": old_prices,
+                            "after": new_prices,
+                        }
+                    )
+                old_avail = _extract_availability(str(old_item.get("text") or ""))
+                new_avail = _extract_availability(str(new_item.get("text") or ""))
+                if old_avail != new_avail and (old_avail or new_avail):
+                    changes.append(
+                        {
+                            "entity_type": "products",
+                            "change_kind": "modified",
+                            "change_field": "product_availability",
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "entity_key": ekey,
+                            "before": old_avail or "unknown",
+                            "after": new_avail or "unknown",
+                        }
+                    )
+                if old_item.get("image_url") != new_item.get("image_url"):
+                    changes.append(
+                        {
+                            "entity_type": "products",
+                            "change_kind": "modified",
+                            "change_field": "product_image",
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "entity_key": ekey,
+                            "before": old_item.get("image_url"),
+                            "after": new_item.get("image_url"),
+                        }
+                    )
+                old_name = PRICE_TOKEN_RE.sub("", str(old_item.get("title") or "")).strip()
+                new_name = PRICE_TOKEN_RE.sub("", str(new_item.get("title") or "")).strip()
+                if old_name != new_name:
+                    changes.append(
+                        {
+                            "entity_type": "products",
+                            "change_kind": "modified",
+                            "change_field": "product_name",
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "entity_key": ekey,
+                            "before": old_item.get("title"),
+                            "after": new_item.get("title"),
+                        }
+                    )
+            else:
+                before_val = _entity_summary_value(bucket, old_item)
+                after_val = _entity_summary_value(bucket, new_item)
+                if before_val != after_val:
+                    changes.append(
+                        {
+                            "entity_type": bucket,
+                            "change_kind": "modified",
+                            "change_field": bucket,
+                            "component_id": comp_id,
+                            "component_type": comp_type,
+                            "entity_key": ekey,
+                            "before": before_val,
+                            "after": after_val,
+                        }
+                    )
+
+    return changes
+
+
+def _layout_key(item: dict[str, Any]) -> tuple[str, str]:
+    sid = item.get("stable_id")
+    etype = str(item.get("element_type") or "element")
+    if sid:
+        return (f"sid:{sid}", etype)
+    return (f"sel:{item.get('selector') or etype}@{item.get('parent_component') or ''}", etype)
+
+
+def detect_layout_changes(
+    previous_snapshot: Any,
+    current_snapshot: Any,
+    *,
+    position_threshold_px: int = 12,
+    size_threshold_px: int = 12,
+    major_shift_ratio: float = 0.35,
+) -> dict[str, Any]:
+    """Compare layout metadata across snapshots while ignoring sub-threshold pixel jitter."""
+    prev_layout: list[dict[str, Any]] = list(_snap_attr(previous_snapshot, "layout", []) or [])
+    curr_layout: list[dict[str, Any]] = list(_snap_attr(current_snapshot, "layout", []) or [])
+
+    if not prev_layout and not curr_layout:
+        return {
+            "has_layout_changes": False,
+            "position_changes": [],
+            "size_changes": [],
+            "visibility_changes": [],
+            "added_elements": [],
+            "removed_elements": [],
+            "major_structural_change": False,
+        }
+
+    prev_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    curr_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in prev_layout:
+        prev_buckets.setdefault(_layout_key(item), []).append(item)
+    for item in curr_layout:
+        curr_buckets.setdefault(_layout_key(item), []).append(item)
+
+    position_changes: list[dict[str, Any]] = []
+    size_changes: list[dict[str, Any]] = []
+    visibility_changes: list[dict[str, Any]] = []
+    added_elements: list[dict[str, Any]] = []
+    removed_elements: list[dict[str, Any]] = []
+
+    all_keys = sorted(set(prev_buckets.keys()) | set(curr_buckets.keys()))
+    for key in all_keys:
+        p_list = prev_buckets.get(key, [])
+        c_list = curr_buckets.get(key, [])
+        common = min(len(p_list), len(c_list))
+        for idx in range(common):
+            pe = p_list[idx]
+            ce = c_list[idx]
+            dx = int(ce.get("x", 0)) - int(pe.get("x", 0))
+            dy = int(ce.get("y", 0)) - int(pe.get("y", 0))
+            dw = int(ce.get("width", 0)) - int(pe.get("width", 0))
+            dh = int(ce.get("height", 0)) - int(pe.get("height", 0))
+            if abs(dx) > position_threshold_px or abs(dy) > position_threshold_px:
+                position_changes.append(
+                    {
+                        "selector": ce.get("selector"),
+                        "element_type": ce.get("element_type"),
+                        "parent_component": ce.get("parent_component"),
+                        "before": {"x": pe.get("x"), "y": pe.get("y")},
+                        "after": {"x": ce.get("x"), "y": ce.get("y")},
+                    }
+                )
+            if abs(dw) > size_threshold_px or abs(dh) > size_threshold_px:
+                size_changes.append(
+                    {
+                        "selector": ce.get("selector"),
+                        "element_type": ce.get("element_type"),
+                        "parent_component": ce.get("parent_component"),
+                        "before": {"width": pe.get("width"), "height": pe.get("height")},
+                        "after": {"width": ce.get("width"), "height": ce.get("height")},
+                    }
+                )
+            if bool(pe.get("visible", True)) != bool(ce.get("visible", True)):
+                visibility_changes.append(
+                    {
+                        "selector": ce.get("selector"),
+                        "element_type": ce.get("element_type"),
+                        "parent_component": ce.get("parent_component"),
+                        "before": bool(pe.get("visible", True)),
+                        "after": bool(ce.get("visible", True)),
+                    }
+                )
+
+        for pe in p_list[common:]:
+            removed_elements.append(
+                {
+                    "selector": pe.get("selector"),
+                    "element_type": pe.get("element_type"),
+                    "parent_component": pe.get("parent_component"),
+                }
+            )
+        for ce in c_list[common:]:
+            added_elements.append(
+                {
+                    "selector": ce.get("selector"),
+                    "element_type": ce.get("element_type"),
+                    "parent_component": ce.get("parent_component"),
+                }
+            )
+
+    affected_count = (
+        len(position_changes)
+        + len(size_changes)
+        + len(visibility_changes)
+        + len(added_elements)
+        + len(removed_elements)
+    )
+    baseline_total = max(1, len(prev_layout))
+    major_structural_change = (
+        affected_count >= 3 and (affected_count / float(baseline_total)) >= major_shift_ratio
+    )
+    has_layout_changes = affected_count > 0
+
+    return {
+        "has_layout_changes": has_layout_changes,
+        "position_changes": position_changes,
+        "size_changes": size_changes,
+        "visibility_changes": visibility_changes,
+        "added_elements": added_elements,
+        "removed_elements": removed_elements,
+        "major_structural_change": major_structural_change,
+    }
+
+
+def classify_snapshot_changes(
+    *,
+    previous_snapshot: Any,
+    current_snapshot: Any,
+    merkle_diff: dict[str, Any],
+    entity_changes: list[dict[str, Any]],
+    layout_diff: dict[str, Any],
+    severity_rules: dict[str, str] | None = None,
+) -> tuple[str, str, str, str, list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Classify detected changes into category, configurable severity, reason, and structured payloads."""
+    rules = {**DEFAULT_SEVERITY_RULES, **(severity_rules or {})}
+    prev_comps = {
+        str(c.get("component_id")): c for c in (_snap_attr(previous_snapshot, "components", []) or [])
+    }
+    curr_comps = {
+        str(c.get("component_id")): c for c in (_snap_attr(current_snapshot, "components", []) or [])
+    }
+
+    candidates: list[tuple[str, str, str, str]] = []  # (category, severity, reason, component)
+
+    # Check critical navigation / core functionality breakage
+    for cid in merkle_diff.get("removed_sections", []):
+        comp = prev_comps.get(cid, {})
+        ctype = str(comp.get("component_type") or "section")
+        if ctype in {"navigation", "header"}:
+            candidates.append(
+                (
+                    "navigation_broken",
+                    rules["navigation_broken"],
+                    f"Primary {ctype} component '{cid}' was removed.",
+                    cid,
+                )
+            )
+        elif ctype in {"main_section", "product_grid"}:
+            candidates.append(
+                (
+                    "functionality_broken",
+                    rules["functionality_broken"],
+                    f"Core page component '{cid}' ({ctype}) was removed.",
+                    cid,
+                )
+            )
+        else:
+            candidates.append(
+                (
+                    "section_changed",
+                    rules["section_changed"],
+                    f"Component '{cid}' ({ctype}) was removed.",
+                    cid,
+                )
+            )
+
+    for cid in merkle_diff.get("added_sections", []):
+        comp = curr_comps.get(cid, {})
+        ctype = str(comp.get("component_type") or "section")
+        candidates.append(
+            (
+                "section_changed",
+                rules["section_changed"],
+                f"New {ctype} component '{cid}' was added.",
+                cid,
+            )
+        )
+
+    # Inspect entity-level changes
+    for ch in entity_changes:
+        etype = ch["entity_type"]
+        kind = ch["change_kind"]
+        field = ch["change_field"]
+        cid = ch["component_id"]
+        ctype = ch["component_type"]
+        ekey = ch["entity_key"]
+
+        if ctype == "navigation" and etype == "links" and kind == "removed":
+            curr_nav_links = [
+                e for e in ((_snap_attr(current_snapshot, "entities", {}) or {}).get("links") or [])
+                if e.get("component_id") == cid
+            ]
+            if not curr_nav_links:
+                candidates.append(
+                    (
+                        "navigation_broken",
+                        rules["navigation_broken"],
+                        f"All navigation links in '{cid}' were removed.",
+                        cid,
+                    )
+                )
+                continue
+
+        if etype == "forms" and kind == "removed":
+            candidates.append(
+                (
+                    "functionality_broken",
+                    rules["functionality_broken"],
+                    f"Interactive form '{ekey}' in '{cid}' was removed.",
+                    cid,
+                )
+            )
+        elif etype == "products" and kind == "removed":
+            candidates.append(
+                (
+                    "product_removed",
+                    rules["product_removed"],
+                    f"Product '{ekey}' was removed from '{cid}'.",
+                    cid,
+                )
+            )
+        elif field == "product_price":
+            candidates.append(
+                (
+                    "product_price_changed",
+                    rules["product_price_changed"],
+                    f"Product price changed for '{ekey}': {ch['before']} -> {ch['after']}.",
+                    cid,
+                )
+            )
+        elif field == "product_availability":
+            candidates.append(
+                (
+                    "product_availability_changed",
+                    rules["product_availability_changed"],
+                    f"Product availability changed for '{ekey}': {ch['before']} -> {ch['after']}.",
+                    cid,
+                )
+            )
+        elif etype == "products" and kind == "added":
+            candidates.append(
+                (
+                    "product_added",
+                    rules["product_added"],
+                    f"New product '{ekey}' was added in '{cid}'.",
+                    cid,
+                )
+            )
+        elif etype == "products":
+            candidates.append(
+                (
+                    "product_modified",
+                    rules["product_modified"],
+                    f"Product field '{field}' changed for '{ekey}'.",
+                    cid,
+                )
+            )
+        elif etype in {"prices"}:
+            candidates.append(
+                (
+                    "product_price_changed",
+                    rules["product_price_changed"],
+                    f"Price changed on '{ekey}' in '{cid}'.",
+                    cid,
+                )
+            )
+        elif etype in {"categories", "filters", "buttons", "tabs", "forms", "pagination", "links"}:
+            if etype == "links" and kind == "modified" and ctype != "navigation":
+                candidates.append(
+                    (
+                        "minor_content_change",
+                        rules["minor_content_change"],
+                        f"Link updated for '{ekey}' in '{cid}'.",
+                        cid,
+                    )
+                )
+            else:
+                candidates.append(
+                    (
+                        "catalog_or_interactive_changed",
+                        rules["catalog_or_interactive_changed"],
+                        f"{etype.title()} entity '{ekey}' {kind} in '{cid}'.",
+                        cid,
+                    )
+                )
+        else:
+            candidates.append(
+                (
+                    "minor_content_change",
+                    rules["minor_content_change"],
+                    f"Minor content change in '{cid}' ({etype}: {ekey}).",
+                    cid,
+                )
+            )
+
+    if layout_diff.get("major_structural_change"):
+        candidates.append(
+            (
+                "major_layout_shift",
+                rules["major_layout_shift"],
+                "Major structural layout shift detected across multiple page elements.",
+                "page",
+            )
+        )
+    elif layout_diff.get("has_layout_changes"):
+        first_loc = (
+            (layout_diff.get("position_changes") or [])
+            + (layout_diff.get("size_changes") or [])
+            + (layout_diff.get("visibility_changes") or [])
+            + (layout_diff.get("added_elements") or [])
+            + (layout_diff.get("removed_elements") or [])
+        )
+        comp_hint = str(first_loc[0].get("parent_component") or "page") if first_loc else "page"
+        candidates.append(
+            (
+                "layout_changed",
+                rules["layout_changed"],
+                "Significant element position, size, or visibility layout change detected.",
+                comp_hint,
+            )
+        )
+
+    if not candidates and merkle_diff.get("page_changed"):
+        changed_secs = merkle_diff.get("changed_sections") or []
+        comp_hint = str(changed_secs[0]) if changed_secs else "main_section:root"
+        candidates.append(
+            (
+                "minor_content_change",
+                rules["minor_content_change"],
+                f"Small text or structural content change detected in '{comp_hint}'.",
+                comp_hint,
+            )
+        )
+
+    # Pick highest-severity candidate deterministically.
+    best_category, best_severity, best_reason, best_component = max(
+        candidates,
+        key=lambda item: SEVERITY_RANK.get(item[1], 1),
+    )
+
+    changed_entities = list(entity_changes)
+    if layout_diff.get("has_layout_changes"):
+        for kind_key in ("position_changes", "size_changes", "visibility_changes", "added_elements", "removed_elements"):
+            for litem in layout_diff.get(kind_key, []):
+                changed_entities.append(
+                    {
+                        "entity_type": "layout",
+                        "change_kind": kind_key,
+                        "component_id": litem.get("parent_component"),
+                        "selector": litem.get("selector"),
+                        "before": litem.get("before"),
+                        "after": litem.get("after"),
+                    }
+                )
+
+    before_values: dict[str, Any] = {
+        "page_hash": merkle_diff.get("previous_page_hash"),
+        "entities": [
+            {"key": ch["entity_key"], "field": ch["change_field"], "value": ch["before"]}
+            for ch in entity_changes[:20]
+        ],
+    }
+    after_values: dict[str, Any] = {
+        "page_hash": merkle_diff.get("current_page_hash"),
+        "entities": [
+            {"key": ch["entity_key"], "field": ch["change_field"], "value": ch["after"]}
+            for ch in entity_changes[:20]
+        ],
+    }
+    if layout_diff.get("has_layout_changes"):
+        layout_before: list[dict[str, Any]] = []
+        layout_after: list[dict[str, Any]] = []
+        for kind_key in ("position_changes", "size_changes", "visibility_changes"):
+            for litem in layout_diff.get(kind_key, [])[:10]:
+                layout_before.append(
+                    {"selector": litem.get("selector"), "kind": kind_key, "value": litem.get("before")}
+                )
+                layout_after.append(
+                    {"selector": litem.get("selector"), "kind": kind_key, "value": litem.get("after")}
+                )
+        before_values["layout"] = layout_before
+        after_values["layout"] = layout_after
+
+    return (
+        best_category,
+        best_severity,
+        best_reason,
+        best_component,
+        changed_entities,
+        before_values,
+        after_values,
+    )
+
+
+def detect_snapshot_changes(
+    previous_snapshot: Any,
+    current_snapshot: Any,
+    *,
+    position_threshold_px: int = 12,
+    size_threshold_px: int = 12,
+    major_shift_ratio: float = 0.35,
+    severity_rules: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compare two Phase 3 snapshots via Merkle hashes, structured entities, and layout metadata."""
+    merkle_diff = compare_merkle_hashes(previous_snapshot, current_snapshot)
+    affected = set(merkle_diff.get("affected_sections", []))
+    entity_changes = compare_structured_entities(
+        previous_snapshot,
+        current_snapshot,
+        target_sections=affected if merkle_diff["page_changed"] else set(),
+    )
+    layout_diff = detect_layout_changes(
+        previous_snapshot,
+        current_snapshot,
+        position_threshold_px=position_threshold_px,
+        size_threshold_px=size_threshold_px,
+        major_shift_ratio=major_shift_ratio,
+    )
+
+    has_changes = bool(merkle_diff["page_changed"] or entity_changes or layout_diff["has_layout_changes"])
+    if not has_changes:
+        return {
+            "has_changes": False,
+            "merkle_diff": merkle_diff,
+            "entity_changes": [],
+            "layout_diff": layout_diff,
+        }
+
+    (
+        change_category,
+        severity,
+        classification_reason,
+        changed_component,
+        changed_entities,
+        before_values,
+        after_values,
+    ) = classify_snapshot_changes(
+        previous_snapshot=previous_snapshot,
+        current_snapshot=current_snapshot,
+        merkle_diff=merkle_diff,
+        entity_changes=entity_changes,
+        layout_diff=layout_diff,
+        severity_rules=severity_rules,
+    )
+    return {
+        "has_changes": True,
+        "merkle_diff": merkle_diff,
+        "entity_changes": entity_changes,
+        "layout_diff": layout_diff,
+        "change_category": change_category,
+        "severity": severity,
+        "classification_reason": classification_reason,
+        "changed_component": changed_component,
+        "changed_entities": changed_entities,
+        "before_values": before_values,
+        "after_values": after_values,
+    }
+
+
+def generate_visual_diff_evidence(
+    before_png: bytes,
+    after_png: bytes,
+    *,
+    settings: MonitorSettings | None = None,
+    visual_elements: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Generate highlighted diff PNG bytes, changed bounding boxes, and visual diff summary."""
+    ssim_score, visual_diff_ratio, regions, _ = analyze_visual_diff(
+        before_png,
+        after_png,
+        settings=settings,
+        visual_elements=visual_elements,
+        ocr_fn=lambda _: (None, "skipped"),
+    )
+
+    arr_a = np.frombuffer(before_png, dtype=np.uint8)
+    arr_b = np.frombuffer(after_png, dtype=np.uint8)
+    raw_a = cv2.imdecode(arr_a, cv2.IMREAD_COLOR)
+    raw_b = cv2.imdecode(arr_b, cv2.IMREAD_COLOR)
+    if raw_a is None or raw_b is None:
+        raise ValueError("Could not decode before or after screenshot PNG.")
+
+    aligned_a, aligned_b = _align_images(raw_a, raw_b)
+    gray_a = cv2.cvtColor(aligned_a, cv2.COLOR_BGR2GRAY)
+    gray_b = cv2.cvtColor(aligned_b, cv2.COLOR_BGR2GRAY)
+    pixel_mask = cv2.absdiff(gray_a, gray_b) > 18
+
+    diff_canvas = aligned_b.copy()
+    if regions:
+        overlay = diff_canvas.copy()
+        region_mask = np.zeros(gray_b.shape, dtype=bool)
+        for region in regions:
+            x1 = max(0, region.x)
+            y1 = max(0, region.y)
+            x2 = min(diff_canvas.shape[1], region.x + region.width)
+            y2 = min(diff_canvas.shape[0], region.y + region.height)
+            if x2 > x1 and y2 > y1:
+                region_mask[y1:y2, x1:x2] = True
+        highlight = pixel_mask & region_mask
+        overlay[highlight] = (40, 40, 235)
+        diff_canvas = cv2.addWeighted(overlay, 0.38, diff_canvas, 0.62, 0)
+
+        for idx, region in enumerate(regions, start=1):
+            x1 = max(0, region.x)
+            y1 = max(0, region.y)
+            x2 = min(diff_canvas.shape[1] - 1, region.x + region.width)
+            y2 = min(diff_canvas.shape[0] - 1, region.y + region.height)
+            cv2.rectangle(diff_canvas, (x1, y1), (x2, y2), (0, 0, 240), 2)
+            label_y = max(16, y1 - 6)
+            cv2.putText(
+                diff_canvas,
+                f"#{idx}",
+                (x1 + 2, label_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 220),
+                2,
+                cv2.LINE_AA,
+            )
+
+    ok, encoded = cv2.imencode(".png", diff_canvas)
+    if not ok:
+        raise ValueError("Failed to encode difference screenshot PNG.")
+
+    diff_pct = round(visual_diff_ratio * 100.0, 4)
+    largest = (
+        [regions[0].x, regions[0].y, regions[0].width, regions[0].height]
+        if regions
+        else None
+    )
+    summary_text = (
+        f"{diff_pct:.2f}% visual difference across {len(regions)} changed region(s)"
+        if regions
+        else "No significant visual pixel difference detected"
+    )
+
+    return {
+        "diff_png_bytes": encoded.tobytes(),
+        "difference_percentage": diff_pct,
+        "ssim_score": round(float(ssim_score), 6),
+        "changed_regions": [r.model_dump() for r in regions],
+        "difference_summary": {
+            "ssim_score": round(float(ssim_score), 6),
+            "difference_percentage": diff_pct,
+            "region_count": len(regions),
+            "largest_region": largest,
+            "summary_text": summary_text,
+        },
+    }

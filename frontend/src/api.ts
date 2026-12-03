@@ -1,7 +1,14 @@
 import type {
   CaptureOptionsPayload,
+  ChangeEvidenceRecord,
+  ChangeEventListResponse,
+  ChangeEventRecord,
   ClearExecutionsResponse,
+  DashboardSummary,
   DeleteExecutionResponse,
+  DiscoveredPagesResponse,
+  EventSeverity,
+  EventStatus,
   ExecutionRecord,
   ExecutionScreenshotsResponse,
   HealthResponse,
@@ -11,12 +18,24 @@ import type {
   MonitorCheckRecord,
   MonitorChecksResponse,
   MonitorDeleteResponse,
+  MonitorHealthResponse,
   MonitorTarget,
   MonitorTargetConfigPayload,
   MonitorTargetListResponse,
   MonitorVersionDetailResponse,
   MonitorVersionRecord,
   MonitorVersionsResponse,
+  PageComponentsResponse,
+  PageDiscoveryStatus,
+  PageHashesResponse,
+  PageSnapshotRecord,
+  PageSnapshotsHistoryResponse,
+  PagesOverviewResponse,
+  RegisteredSite,
+  SiteDiscoveryPayload,
+  SiteDiscoveryStatus,
+  SiteListResponse,
+  SiteRegisterPayload,
   WebsitesResponse,
 } from "./types";
 
@@ -200,4 +219,216 @@ export function resolveMonitorScreenshotUrl(version: MonitorVersionRecord): stri
   return `${MONITOR_API_BASE}/api/monitor/versions/${encodeURIComponent(
     version.version_id
   )}/screenshot`;
+}
+
+export function fetchMonitorHealth(): Promise<MonitorHealthResponse> {
+  return requestMonitorJson<MonitorHealthResponse>("/api/monitor/health");
+}
+
+export function fetchDashboardSummary(): Promise<DashboardSummary> {
+  return requestMonitorJson<DashboardSummary>("/api/dashboard/summary");
+}
+
+export function registerSite(payload: SiteRegisterPayload): Promise<RegisteredSite> {
+  return requestMonitorJson<RegisteredSite>("/api/sites", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchSites(): Promise<SiteListResponse> {
+  return requestMonitorJson<SiteListResponse>("/api/sites");
+}
+
+export function fetchSite(siteId: string): Promise<RegisteredSite> {
+  return requestMonitorJson<RegisteredSite>(`/api/sites/${encodeURIComponent(siteId)}`);
+}
+
+export function startSiteDiscovery(
+  siteId: string,
+  payload?: SiteDiscoveryPayload
+): Promise<SiteDiscoveryStatus> {
+  return requestMonitorJson<SiteDiscoveryStatus>(
+    `/api/sites/${encodeURIComponent(siteId)}/discover`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+}
+
+export function fetchSitePages(siteId: string): Promise<DiscoveredPagesResponse> {
+  return requestMonitorJson<DiscoveredPagesResponse>(
+    `/api/sites/${encodeURIComponent(siteId)}/pages`
+  );
+}
+
+export function fetchSiteDiscoveryStatus(siteId: string): Promise<SiteDiscoveryStatus> {
+  return requestMonitorJson<SiteDiscoveryStatus>(
+    `/api/sites/${encodeURIComponent(siteId)}/discovery`
+  );
+}
+
+export function fetchPagesOverview(params?: {
+  site_id?: string;
+  discovery_status?: PageDiscoveryStatus;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<PagesOverviewResponse> {
+  const qs = new URLSearchParams();
+  if (params?.site_id) qs.set("site_id", params.site_id);
+  if (params?.discovery_status) qs.set("discovery_status", params.discovery_status);
+  if (params?.search) qs.set("search", params.search);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return requestMonitorJson<PagesOverviewResponse>(`/api/pages${query ? `?${query}` : ""}`);
+}
+
+export function fetchLatestPageSnapshot(pageId: string): Promise<PageSnapshotRecord> {
+  return requestMonitorJson<PageSnapshotRecord>(
+    `/api/pages/${encodeURIComponent(pageId)}/snapshot`
+  );
+}
+
+export function fetchPageSnapshots(
+  pageId: string,
+  limit = 50
+): Promise<PageSnapshotsHistoryResponse> {
+  return requestMonitorJson<PageSnapshotsHistoryResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/snapshots?limit=${limit}`
+  );
+}
+
+export function fetchPageComponents(
+  pageId: string,
+  snapshotId?: string
+): Promise<PageComponentsResponse> {
+  const qs = snapshotId ? `?snapshot_id=${encodeURIComponent(snapshotId)}` : "";
+  return requestMonitorJson<PageComponentsResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/components${qs}`
+  );
+}
+
+export function fetchPageHashes(
+  pageId: string,
+  snapshotId?: string
+): Promise<PageHashesResponse> {
+  const qs = snapshotId ? `?snapshot_id=${encodeURIComponent(snapshotId)}` : "";
+  return requestMonitorJson<PageHashesResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/hashes${qs}`
+  );
+}
+
+export function fetchEvents(params?: {
+  site_id?: string;
+  page_id?: string;
+  severity?: EventSeverity;
+  status?: EventStatus;
+  limit?: number;
+  offset?: number;
+}): Promise<ChangeEventListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.site_id) qs.set("site_id", params.site_id);
+  if (params?.page_id) qs.set("page_id", params.page_id);
+  if (params?.severity) qs.set("severity", params.severity);
+  if (params?.status) qs.set("status", params.status);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return requestMonitorJson<ChangeEventListResponse>(`/api/events${query ? `?${query}` : ""}`);
+}
+
+export function fetchEventDetail(eventId: string): Promise<ChangeEventRecord> {
+  return requestMonitorJson<ChangeEventRecord>(
+    `/api/events/${encodeURIComponent(eventId)}`
+  );
+}
+
+export function fetchPageEvents(
+  pageId: string,
+  limit = 50,
+  offset = 0
+): Promise<ChangeEventListResponse> {
+  return requestMonitorJson<ChangeEventListResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/events?limit=${limit}&offset=${offset}`
+  );
+}
+
+export function updateEventStatus(
+  eventId: string,
+  status: EventStatus
+): Promise<ChangeEventRecord> {
+  return requestMonitorJson<ChangeEventRecord>(
+    `/api/events/${encodeURIComponent(eventId)}/status`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    }
+  );
+}
+
+export function fetchEventEvidence(eventId: string): Promise<ChangeEvidenceRecord> {
+  return requestMonitorJson<ChangeEvidenceRecord>(
+    `/api/events/${encodeURIComponent(eventId)}/evidence`
+  );
+}
+
+export function resolveEvidenceImageUrl(
+  eventId: string,
+  kind: "before" | "after" | "diff",
+  download = false
+): string {
+  const suffix = download ? "?download=true" : "";
+  return `${MONITOR_API_BASE}/api/events/${encodeURIComponent(eventId)}/evidence/${kind}${suffix}`;
+}
+
+export function deleteSite(siteId: string): Promise<import("./types").SiteDeleteResponse> {
+  return requestMonitorJson<import("./types").SiteDeleteResponse>(
+    `/api/sites/${encodeURIComponent(siteId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function deleteDiscoveredPage(pageId: string): Promise<import("./types").PageDeleteResponse> {
+  return requestMonitorJson<import("./types").PageDeleteResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function clearMonitoringData(
+  payload: import("./types").MonitoringClearRequest
+): Promise<import("./types").MonitoringClearResponse> {
+  return requestMonitorJson<import("./types").MonitoringClearResponse>("/api/monitoring/clear", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function capturePageSnapshot(
+  pageId: string
+): Promise<import("./types").ManualSnapshotCaptureResponse> {
+  return requestMonitorJson<import("./types").ManualSnapshotCaptureResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/capture`,
+    { method: "POST" }
+  );
+}
+
+export function resolveSnapshotScreenshotUrl(snapshotId: string, download = false): string {
+  const suffix = download ? "?download=true" : "";
+  return `${MONITOR_API_BASE}/api/snapshots/${encodeURIComponent(snapshotId)}/screenshot${suffix}`;
+}
+
+export function fetchEventComparison(
+  eventId: string
+): Promise<import("./types").EventComparisonResponse> {
+  return requestMonitorJson<import("./types").EventComparisonResponse>(
+    `/api/events/${encodeURIComponent(eventId)}/comparison`
+  );
 }

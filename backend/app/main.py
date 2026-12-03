@@ -8,7 +8,7 @@ import re
 import shutil
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -23,9 +23,6 @@ from .config import (
     ExecutionRecord,
     ExecutionScreenshotsResponse,
     HealthResponse,
-    JourneyPresetsResponse,
-    JourneyRequest,
-    JourneyResponse,
     ScreenshotItem,
     Settings,
     WebsiteSummary,
@@ -35,6 +32,15 @@ from .config import (
     sanitize_domain,
     validate_http_url,
 )
+from .change_monitor.api import (
+    _get_version_by_id,
+    _validate_safe_id,
+    create_monitor_router,
+    create_site_router,
+    get_monitor_scheduler_status,
+)
+from .change_monitor.monitor import ChangeMonitorService, MonitorScheduler
+from .change_monitor.storage import MonitorSettings, MonitorStorage
 from .database import (
     check_db_health,
     clear_executions,
@@ -45,7 +51,6 @@ from .database import (
     list_all_executions,
     list_executions,
 )
-from .journeys import JOURNEY_PRESETS, run_journey
 
 logger = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_.-]+\.png$")
@@ -64,17 +69,27 @@ def _get_capture_semaphore(request: Request, limit: int) -> asyncio.Semaphore:
     return sem
 
 
+# The monitoring runtime is shared by the unified API router and application lifespan.
+monitor_settings = MonitorSettings()
+monitor_storage = MonitorStorage(monitor_settings)
+monitor_service = ChangeMonitorService(storage=monitor_storage, settings=monitor_settings)
+monitor_scheduler = MonitorScheduler(monitor_service, poll_interval_seconds=1.0)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Ensure storage directory, SQLite schema, and capture semaphore exist on startup."""
+    """Initialize both SQLite stores and manage the capture/monitoring runtimes."""
     settings = get_settings()
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     init_db(settings.database_path)
+    monitor_storage.init_db()
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
     application.state.capture_semaphore_loop = asyncio.get_running_loop()
+    monitor_scheduler.start()
     try:
         yield
     finally:
+        await monitor_scheduler.stop()
         application.state.capture_semaphore = None
         application.state.capture_semaphore_loop = None
 
@@ -83,6 +98,22 @@ app = FastAPI(
     title="Universal Website Screenshot Capture",
     version="0.3.0",
     lifespan=lifespan,
+)
+
+# Keep screenshot capture, site discovery, and change monitoring under one FastAPI application.
+app.include_router(
+    create_monitor_router(
+        service=monitor_service,
+        scheduler=monitor_scheduler,
+        settings=monitor_settings,
+    )
+)
+app.include_router(
+    create_site_router(
+        service=monitor_service,
+        scheduler=monitor_scheduler,
+        settings=monitor_settings,
+    )
 )
 
 app.add_middleware(
@@ -94,9 +125,54 @@ app.add_middleware(
         "http://127.0.0.1:4173",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
+
+
+@app.get("/api/monitor/health", tags=["change-monitor"])
+async def monitor_health() -> dict[str, object]:
+    """Verify the monitoring SQLite store and report scheduler status."""
+    monitor_storage.init_db()
+    with closing(monitor_storage._connect()) as conn:
+        row = conn.execute("SELECT 1").fetchone()
+    db_ok = row is not None and row[0] == 1
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database_connected": db_ok,
+        "database_path": monitor_settings.database_path.name,
+        "scheduler": get_monitor_scheduler_status(monitor_scheduler),
+    }
+
+
+@app.get("/api/monitor/versions/{version_id}/screenshot", tags=["change-monitor"])
+async def serve_monitor_version_screenshot(
+    version_id: str,
+    download: bool = Query(default=False),
+) -> FileResponse:
+    """Safely serve a screenshot belonging to a stored monitoring version."""
+    _validate_safe_id(version_id, "version_id")
+    version, _ = _get_version_by_id(monitor_storage, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail=f"Monitor version '{version_id}' not found.")
+
+    storage_root = monitor_settings.storage_dir.resolve()
+    targets_root = (storage_root / "targets").resolve()
+    screenshot_path = monitor_storage.resolve_artifact_path(version.screenshot_path).resolve()
+    if (
+        screenshot_path == targets_root
+        or not screenshot_path.is_relative_to(targets_root)
+        or screenshot_path.suffix.lower() != ".png"
+        or screenshot_path.name != "screenshot.png"
+        or not screenshot_path.is_file()
+    ):
+        raise HTTPException(status_code=404, detail="Monitoring screenshot not found.")
+
+    headers = (
+        {"Content-Disposition": f'attachment; filename="v{version.version_number}_{version_id}.png"'}
+        if download else None
+    )
+    return FileResponse(screenshot_path, media_type="image/png", headers=headers)
 
 
 def _collect_execution_screenshots(
@@ -198,33 +274,6 @@ async def capture_endpoint(
             settings=settings,
         )
     return CaptureResponse(executions=executions)
-
-
-@app.get("/api/journeys/presets", response_model=JourneyPresetsResponse)
-async def list_journey_presets_endpoint() -> JourneyPresetsResponse:
-    """Return available built-in website journey presets and device catalogs."""
-    return JourneyPresetsResponse(presets=JOURNEY_PRESETS)
-
-
-@app.post("/api/journeys/run", response_model=JourneyResponse)
-async def run_journey_endpoint(
-    request: Request,
-    payload: JourneyRequest,
-    settings: Settings = Depends(get_settings),
-) -> JourneyResponse:
-    """Validate target URL against SSRF rules and execute an automated multi-step journey."""
-    assert payload.website_url is not None
-    try:
-        validate_http_url(payload.website_url, allow_private=settings.allow_private_urls)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    settings.storage_dir.mkdir(parents=True, exist_ok=True)
-    init_db(settings.database_path)
-
-    semaphore = _get_capture_semaphore(request, settings.max_concurrent_captures)
-    async with semaphore:
-        return await run_journey(payload, settings)
 
 
 @app.get("/api/executions", response_model=list[ExecutionRecord])

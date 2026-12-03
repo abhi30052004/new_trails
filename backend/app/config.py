@@ -8,13 +8,16 @@ import re
 import socket
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_STORAGE_DIR = BACKEND_DIR / "storage"
 DEFAULT_DATABASE_PATH = DEFAULT_STORAGE_DIR / "executions.db"
+DEFAULT_NAVIGATION_TIMEOUT_MS = 30000
+DEFAULT_DOM_WAIT_MS = 5000
+DEFAULT_PAGE_INIT_WAIT_MS = 1000
 
 BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -26,6 +29,62 @@ BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
         "169.254.169.254",
     }
 )
+
+
+TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "utm_id",
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "yclid",
+        "mc_cid",
+        "mc_eid",
+        "_ga",
+        "_gl",
+        "igshid",
+        "mkt_tok",
+        "vero_id",
+    }
+)
+
+
+def normalize_http_url(raw_url: str | None) -> str | None:
+    """Normalize an HTTP/HTTPS URL: drop fragments, strip tracking params, normalize trailing slashes."""
+    if not raw_url:
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return None
+    netloc = parsed.netloc.lower()
+    if (scheme == "http" and netloc.endswith(":80")) or (scheme == "https" and netloc.endswith(":443")):
+        netloc = netloc.rsplit(":", 1)[0]
+    path = parsed.path or "/"
+    if len(path) > 1:
+        path = path.rstrip("/") or "/"
+    filtered_qs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+    ]
+    return urlunparse((scheme, netloc, path, "", urlencode(sorted(filtered_qs)), ""))
+
+
+def is_same_site(host_a: str, host_b: str) -> bool:
+    """Treat 'www.example.com' and 'example.com' as the same domain."""
+    return host_a.lower().removeprefix("www.") == host_b.lower().removeprefix("www.")
 
 
 def sanitize_domain(raw_url: str) -> str:
@@ -117,7 +176,9 @@ class Settings(BaseModel):
     )
     default_viewport_width: int = Field(default=1440, ge=320, le=3840)
     default_viewport_height: int = Field(default=900, ge=240, le=2160)
-    default_timeout_ms: int = Field(default=30000, ge=1000, le=120000)
+    default_timeout_ms: int = Field(default=DEFAULT_NAVIGATION_TIMEOUT_MS, ge=1000, le=120000)
+    default_dom_wait_ms: int = Field(default=DEFAULT_DOM_WAIT_MS, ge=500, le=30000)
+    default_page_init_wait_ms: int = Field(default=DEFAULT_PAGE_INIT_WAIT_MS, ge=0, le=15000)
     default_scroll_step_px: int = Field(default=600, ge=100, le=2000)
     default_scroll_delay_ms: int = Field(default=300, ge=0, le=5000)
     default_wait_after_load_ms: int = Field(default=1500, ge=0, le=30000)

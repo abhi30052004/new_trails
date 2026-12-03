@@ -3,25 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
 import re
 import shutil
-from contextlib import closing
-from typing import Any
+from contextlib import closing, suppress
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Body, HTTPException, Query, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from .analyzer import (
+    compare_merkle_hashes,
+    compare_structured_entities,
+    detect_layout_changes,
+)
 from .monitor import ChangeMonitorService, MonitorScheduler
 from .storage import (
     ChangedRegion,
+    ChangeEvidenceRecord,
+    ChangeEventRecord,
+    DashboardSummary,
+    DiscoveredPageRecord,
+    DuplicateSiteError,
+    EventSeverity,
+    EventStatus,
+    EventStatusUpdateRequest,
     MonitorCheckRecord,
     MonitorSettings,
     MonitorStorage,
     MonitorTarget,
     MonitorTargetConfig,
     MonitorVersionRecord,
+    PageDiscoveryStatus,
+    PageOverviewRecord,
+    PageSnapshotRecord,
+    PageSnapshotSummary,
+    RegisteredSite,
     SemanticChange,
+    SiteDiscoveryRequest,
+    SiteDiscoveryStatus,
+    SiteRegisterRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +91,164 @@ class MonitorDeleteResponse(BaseModel):
     target_id: str
 
 
+class SiteListResponse(BaseModel):
+    """Response payload for GET /api/sites."""
+
+    total: int
+    sites: list[RegisteredSite]
+
+
+class DiscoveredPagesResponse(BaseModel):
+    """Response payload for GET /api/sites/{site_id}/pages."""
+
+    site_id: str
+    total: int
+    pages: list[DiscoveredPageRecord]
+
+
+class PageSnapshotsHistoryResponse(BaseModel):
+    """Response payload for GET /api/pages/{page_id}/snapshots."""
+
+    page_id: str
+    total: int
+    snapshots: list[PageSnapshotSummary]
+
+
+class PageComponentsResponse(BaseModel):
+    """Response payload for GET /api/pages/{page_id}/components."""
+
+    page_id: str
+    snapshot_id: str
+    version_number: int
+    page_hash: str
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    entities: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    layout: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PageHashesResponse(BaseModel):
+    """Response payload for GET /api/pages/{page_id}/hashes."""
+
+    page_id: str
+    snapshot_id: str
+    version_number: int
+    captured_at: str
+    page_hash: str
+    dom_content_hash: str
+    dom_structure_hash: str
+    section_hashes: dict[str, str] = Field(default_factory=dict)
+    element_hashes: list[dict[str, str]] = Field(default_factory=list)
+
+
+class ChangeEventListResponse(BaseModel):
+    """Response payload for GET /api/events and GET /api/pages/{page_id}/events."""
+
+    total: int
+    events: list[ChangeEventRecord]
+
+
+class PagesOverviewResponse(BaseModel):
+    """Paginated response payload for GET /api/pages."""
+
+    total: int
+    limit: int
+    offset: int
+    pages: list[PageOverviewRecord]
+
+
+class MonitoringClearRequest(BaseModel):
+    """Request payload for POST /api/monitoring/clear."""
+
+    scope: Literal["all", "site"] = "all"
+    site_id: str | None = None
+    delete_registered_sites: bool = False
+
+
+class MonitoringClearResponse(BaseModel):
+    """Response payload for POST /api/monitoring/clear."""
+
+    status: str
+    scope: Literal["all", "site"]
+    site_id: str | None = None
+    deleted_sites: int = 0
+    deleted_pages: int = 0
+    deleted_targets: int = 0
+    deleted_snapshots: int = 0
+    deleted_events: int = 0
+    deleted_evidence: int = 0
+    deleted_artifact_dirs: int = 0
+    capture_db_preserved: bool = True
+
+
+class SiteDeleteResponse(BaseModel):
+    """Response payload for DELETE /api/sites/{site_id}."""
+
+    status: str
+    site_id: str
+    deleted_pages: int = 0
+    deleted_targets: int = 0
+    deleted_snapshots: int = 0
+    deleted_events: int = 0
+    deleted_evidence: int = 0
+
+
+class PageDeleteResponse(BaseModel):
+    """Response payload for DELETE /api/pages/{page_id}."""
+
+    status: str
+    page_id: str
+    deleted_snapshots: int = 0
+    deleted_events: int = 0
+    deleted_evidence: int = 0
+
+
+class ManualSnapshotCaptureResponse(BaseModel):
+    """Response payload for POST /api/pages/{page_id}/capture."""
+
+    capture_status: str
+    page_id: str
+    site_id: str
+    target_id: str
+    url: str
+    final_url: str
+    page_title: str
+    captured_at: str
+    snapshot_id: str | None = None
+    version_number: int | None = None
+    page_hash: str | None = None
+    meaningful_changes_detected: bool = False
+    event_id: str | None = None
+    duration_seconds: float = 0.0
+    error_details: str | None = None
+
+
+class EventComparisonResponse(BaseModel):
+    """Structured & HTML/DOM comparison payload for GET /api/events/{event_id}/comparison."""
+
+    event: ChangeEventRecord
+    previous_snapshot_id: str
+    current_snapshot_id: str
+    previous_version_number: int
+    current_version_number: int
+    previous_captured_at: str
+    current_captured_at: str
+    previous_page_hash: str
+    current_page_hash: str
+    previous_components: list[dict[str, Any]] = Field(default_factory=list)
+    current_components: list[dict[str, Any]] = Field(default_factory=list)
+    added_sections: list[str] = Field(default_factory=list)
+    removed_sections: list[str] = Field(default_factory=list)
+    changed_sections: list[str] = Field(default_factory=list)
+    added_elements: list[dict[str, Any]] = Field(default_factory=list)
+    removed_elements: list[dict[str, Any]] = Field(default_factory=list)
+    modified_elements: list[dict[str, Any]] = Field(default_factory=list)
+    entity_changes: list[dict[str, Any]] = Field(default_factory=list)
+    layout_diff: dict[str, Any] = Field(default_factory=dict)
+    previous_dom_snippet: str = ""
+    current_dom_snippet: str = ""
+    unified_dom_diff: list[str] = Field(default_factory=list)
+
+
 class _MonitorRuntime:
     """Isolated runtime state for change-monitor API calls and optional scheduler control."""
 
@@ -86,6 +267,8 @@ class _MonitorRuntime:
         self.scheduler = scheduler or MonitorScheduler(self.service)
         self._semaphore: asyncio.Semaphore | None = None
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._discovery_tasks: set[asyncio.Task[Any]] = set()
+        self._discovery_tasks_by_site: dict[str, asyncio.Task[Any]] = {}
 
     def get_semaphore(self) -> asyncio.Semaphore:
         """Return a check-concurrency semaphore bound to the active event loop."""
@@ -346,4 +529,855 @@ def create_monitor_router(
     return api_router
 
 
+def create_site_router(
+    *,
+    service: ChangeMonitorService | None = None,
+    scheduler: MonitorScheduler | None = None,
+    settings: MonitorSettings | None = None,
+) -> APIRouter:
+    """Build a FastAPI APIRouter for site registration and automatic internal page discovery."""
+    runtime = (
+        _default_runtime
+        if service is None and scheduler is None and settings is None
+        else _MonitorRuntime(service=service, scheduler=scheduler, settings=settings)
+    )
+    site_router = APIRouter(tags=["site-discovery"])
+
+    async def _run_coordinated_mutation(
+        *,
+        site_id: str | None = None,
+        target_ids: list[str] | None = None,
+        fn: Any,
+    ) -> Any:
+        """Stop active discovery/scheduler work and drain in-flight target checks before mutating DB."""
+        was_running = get_monitor_scheduler_status(runtime.scheduler)["running"]
+        if was_running:
+            await runtime.scheduler.stop()
+
+        try:
+            tasks_to_cancel: list[asyncio.Task[Any]] = []
+            if site_id is not None:
+                task = runtime._discovery_tasks_by_site.get(site_id)
+                if task is not None and not task.done():
+                    tasks_to_cancel.append(task)
+            else:
+                tasks_to_cancel = [t for t in list(runtime._discovery_tasks) if not t.done()]
+
+            for task in tasks_to_cancel:
+                task.cancel()
+            for task in tasks_to_cancel:
+                with suppress(BaseException):
+                    await task
+
+            wait_targets = (
+                list(target_ids)
+                if target_ids is not None
+                else list(runtime.service.active_targets)
+            )
+            for tid in wait_targets:
+                async with runtime.service._get_target_lock(tid):
+                    pass
+
+            return fn()
+        finally:
+            if was_running:
+                runtime.scheduler.start()
+
+    @site_router.post(
+        "/api/sites",
+        response_model=RegisteredSite,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def register_site_endpoint(payload: SiteRegisterRequest) -> RegisteredSite:
+        """Register a website URL for automatic internal page discovery."""
+        try:
+            return runtime.storage.register_site(payload)
+        except DuplicateSiteError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from exc
+
+    @site_router.get(
+        "/api/sites",
+        response_model=SiteListResponse,
+    )
+    async def list_sites_endpoint() -> SiteListResponse:
+        """List registered websites."""
+        sites = runtime.storage.list_sites()
+        return SiteListResponse(total=len(sites), sites=sites)
+
+    @site_router.get(
+        "/api/sites/{site_id}",
+        response_model=RegisteredSite,
+    )
+    async def get_site_endpoint(site_id: str) -> RegisteredSite:
+        """Retrieve details for a registered website."""
+        _validate_safe_id(site_id, "site_id")
+        site = runtime.storage.get_site(site_id)
+        if site is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        return site
+
+    @site_router.post(
+        "/api/sites/{site_id}/discover",
+        response_model=SiteDiscoveryStatus,
+    )
+    async def start_site_discovery_endpoint(
+        site_id: str,
+        payload: SiteDiscoveryRequest | None = Body(default=None),
+    ) -> SiteDiscoveryStatus:
+        """Start automatic BFS discovery of internal pages for a registered website."""
+        _validate_safe_id(site_id, "site_id")
+        site = runtime.storage.get_site(site_id)
+        if site is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        if site.status == "discovering":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Discovery is already running for site '{site_id}'.",
+            )
+
+        req = payload or SiteDiscoveryRequest()
+        if req.background:
+            runtime.storage.update_site_discovery_state(
+                site_id,
+                status="discovering",
+                max_pages=req.max_pages,
+                monitor_interval_seconds=req.monitor_interval_seconds,
+                discovery_started_at=site.discovery_started_at,
+                discovery_completed_at=None,
+                discovery_error=None,
+            )
+            task = asyncio.create_task(
+                runtime.service.discover_site(
+                    site_id,
+                    max_pages=req.max_pages,
+                    monitor_interval_seconds=req.monitor_interval_seconds,
+                    register_for_monitoring=req.register_for_monitoring,
+                )
+            )
+            runtime._discovery_tasks.add(task)
+            runtime._discovery_tasks_by_site[site_id] = task
+            task.add_done_callback(runtime._discovery_tasks.discard)
+            task.add_done_callback(
+                lambda done_task, sid=site_id: (
+                    runtime._discovery_tasks_by_site.pop(sid, None)
+                    if runtime._discovery_tasks_by_site.get(sid) is done_task
+                    else None
+                )
+            )
+            status_obj = runtime.storage.get_site_discovery_status(site_id)
+            assert status_obj is not None
+            return status_obj
+
+        async with runtime.get_semaphore():
+            return await runtime.service.discover_site(
+                site_id,
+                max_pages=req.max_pages,
+                monitor_interval_seconds=req.monitor_interval_seconds,
+                register_for_monitoring=req.register_for_monitoring,
+            )
+
+    @site_router.get(
+        "/api/sites/{site_id}/pages",
+        response_model=DiscoveredPagesResponse,
+    )
+    async def list_discovered_pages_endpoint(site_id: str) -> DiscoveredPagesResponse:
+        """List discovered internal pages for a registered website."""
+        _validate_safe_id(site_id, "site_id")
+        if runtime.storage.get_site(site_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        pages = runtime.storage.list_discovered_pages(site_id)
+        return DiscoveredPagesResponse(site_id=site_id, total=len(pages), pages=pages)
+
+    @site_router.get(
+        "/api/sites/{site_id}/discovery",
+        response_model=SiteDiscoveryStatus,
+    )
+    async def get_site_discovery_status_endpoint(site_id: str) -> SiteDiscoveryStatus:
+        """Return discovery progress and counts for a registered website."""
+        _validate_safe_id(site_id, "site_id")
+        status_obj = runtime.storage.get_site_discovery_status(site_id)
+        if status_obj is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        return status_obj
+
+    def _resolve_latest_or_by_id(page_id: str, snapshot_id: str | None = None) -> PageSnapshotRecord:
+        _validate_safe_id(page_id, "page_id")
+        if runtime.storage.resolve_page_or_target(page_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page '{page_id}' not found.",
+            )
+        if snapshot_id is not None:
+            _validate_safe_id(snapshot_id, "snapshot_id")
+            snap = runtime.storage.get_page_snapshot_by_id(snapshot_id)
+            if snap is None or (snap.page_id != page_id and snap.target_id != page_id):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Snapshot '{snapshot_id}' not found for page '{page_id}'.",
+                )
+            return snap
+        snap = runtime.storage.get_latest_page_snapshot(page_id)
+        if snap is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No snapshots captured yet for page '{page_id}'.",
+            )
+        return snap
+
+    @site_router.get(
+        "/api/pages/{page_id}/snapshot",
+        response_model=PageSnapshotRecord,
+        tags=["dom-snapshots"],
+    )
+    async def get_latest_page_snapshot_endpoint(page_id: str) -> PageSnapshotRecord:
+        """Retrieve the latest Phase 3 DOM snapshot for a page."""
+        return _resolve_latest_or_by_id(page_id)
+
+    @site_router.get(
+        "/api/pages/{page_id}/snapshots",
+        response_model=PageSnapshotsHistoryResponse,
+        tags=["dom-snapshots"],
+    )
+    async def list_page_snapshots_endpoint(
+        page_id: str,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> PageSnapshotsHistoryResponse:
+        """Retrieve Phase 3 DOM snapshot history for a page."""
+        _validate_safe_id(page_id, "page_id")
+        if runtime.storage.resolve_page_or_target(page_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page '{page_id}' not found.",
+            )
+        snapshots = runtime.storage.list_page_snapshots(page_id, limit=limit)
+        return PageSnapshotsHistoryResponse(
+            page_id=page_id,
+            total=len(snapshots),
+            snapshots=snapshots,
+        )
+
+    @site_router.get(
+        "/api/pages/{page_id}/components",
+        response_model=PageComponentsResponse,
+        tags=["dom-snapshots"],
+    )
+    async def get_page_components_endpoint(
+        page_id: str,
+        snapshot_id: str | None = Query(default=None),
+    ) -> PageComponentsResponse:
+        """Inspect extracted components, structured entities, and layout metadata for a page."""
+        snap = _resolve_latest_or_by_id(page_id, snapshot_id=snapshot_id)
+        return PageComponentsResponse(
+            page_id=snap.page_id,
+            snapshot_id=snap.snapshot_id,
+            version_number=snap.version_number,
+            page_hash=snap.page_hash,
+            components=snap.components,
+            entities=snap.entities,
+            layout=snap.layout,
+        )
+
+    @site_router.get(
+        "/api/pages/{page_id}/hashes",
+        response_model=PageHashesResponse,
+        tags=["dom-snapshots"],
+    )
+    async def get_page_hashes_endpoint(
+        page_id: str,
+        snapshot_id: str | None = Query(default=None),
+    ) -> PageHashesResponse:
+        """View hierarchical Merkle hashes (element, section, and page-level) for a page."""
+        snap = _resolve_latest_or_by_id(page_id, snapshot_id=snapshot_id)
+        return PageHashesResponse(
+            page_id=snap.page_id,
+            snapshot_id=snap.snapshot_id,
+            version_number=snap.version_number,
+            captured_at=snap.captured_at,
+            page_hash=snap.page_hash,
+            dom_content_hash=snap.dom_content_hash,
+            dom_structure_hash=snap.dom_structure_hash,
+            section_hashes=snap.section_hashes,
+            element_hashes=snap.element_hashes,
+        )
+
+    @site_router.get(
+        "/api/events",
+        response_model=ChangeEventListResponse,
+        tags=["change-events"],
+    )
+    async def list_change_events_endpoint(
+        site_id: str | None = Query(default=None),
+        page_id: str | None = Query(default=None),
+        severity: EventSeverity | None = Query(default=None),
+        event_status: EventStatus | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> ChangeEventListResponse:
+        """List detected change events with optional site, page, severity, and status filters."""
+        if site_id is not None:
+            _validate_safe_id(site_id, "site_id")
+        if page_id is not None:
+            _validate_safe_id(page_id, "page_id")
+        events = runtime.storage.list_change_events(
+            site_id=site_id,
+            page_id=page_id,
+            severity=severity,
+            status=event_status,
+            limit=limit,
+            offset=offset,
+        )
+        return ChangeEventListResponse(total=len(events), events=events)
+
+    @site_router.get(
+        "/api/events/{event_id}",
+        response_model=ChangeEventRecord,
+        tags=["change-events"],
+    )
+    async def get_change_event_endpoint(event_id: str) -> ChangeEventRecord:
+        """Retrieve details for a single change event."""
+        _validate_safe_id(event_id, "event_id")
+        event = runtime.storage.get_change_event(event_id)
+        if event is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Change event '{event_id}' not found.",
+            )
+        return event
+
+    @site_router.get(
+        "/api/pages/{page_id}/events",
+        response_model=ChangeEventListResponse,
+        tags=["change-events"],
+    )
+    async def list_page_events_endpoint(
+        page_id: str,
+        severity: EventSeverity | None = Query(default=None),
+        event_status: EventStatus | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> ChangeEventListResponse:
+        """Retrieve detected change events for a particular page."""
+        _validate_safe_id(page_id, "page_id")
+        if runtime.storage.resolve_page_or_target(page_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page '{page_id}' not found.",
+            )
+        events = runtime.storage.list_change_events(
+            page_id=page_id,
+            severity=severity,
+            status=event_status,
+            limit=limit,
+            offset=offset,
+        )
+        return ChangeEventListResponse(total=len(events), events=events)
+
+    @site_router.patch(
+        "/api/events/{event_id}/status",
+        response_model=ChangeEventRecord,
+        tags=["change-events"],
+    )
+    async def update_change_event_status_endpoint(
+        event_id: str,
+        payload: EventStatusUpdateRequest,
+    ) -> ChangeEventRecord:
+        """Update the workflow status of a change event."""
+        _validate_safe_id(event_id, "event_id")
+        updated = runtime.storage.update_change_event_status(event_id, payload.status)
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Change event '{event_id}' not found.",
+            )
+        return updated
+
+    def _get_event_evidence_or_404(event_id: str) -> ChangeEvidenceRecord:
+        _validate_safe_id(event_id, "event_id")
+        if runtime.storage.get_change_event(event_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Change event '{event_id}' not found.",
+            )
+        evidence = runtime.storage.get_change_evidence_by_event(event_id)
+        if evidence is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Evidence for event '{event_id}' not found.",
+            )
+        return evidence
+
+    def _serve_evidence_png(event_id: str, kind: str, download: bool) -> FileResponse:
+        evidence = _get_event_evidence_or_404(event_id)
+        path_map = {
+            "before": evidence.before_screenshot_path,
+            "after": evidence.after_screenshot_path,
+            "diff": evidence.diff_screenshot_path,
+        }
+        stored_path = path_map.get(kind)
+        if not stored_path:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{kind.title()} screenshot is unavailable for event '{event_id}'.",
+            )
+
+        storage_root = runtime.storage.settings.storage_dir.resolve()
+        targets_root = (storage_root / "targets").resolve()
+        resolved = runtime.storage.resolve_artifact_path(stored_path).resolve()
+        if (
+            resolved == targets_root
+            or not resolved.is_relative_to(targets_root)
+            or resolved.name != f"{kind}.png"
+            or not resolved.is_file()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{kind.title()} screenshot file not found for event '{event_id}'.",
+            )
+
+        headers = (
+            {"Content-Disposition": f'attachment; filename="{event_id}_{kind}.png"'}
+            if download
+            else None
+        )
+        return FileResponse(resolved, media_type="image/png", headers=headers)
+
+    @site_router.get(
+        "/api/events/{event_id}/evidence",
+        response_model=ChangeEvidenceRecord,
+        tags=["change-evidence"],
+    )
+    async def get_event_evidence_endpoint(event_id: str) -> ChangeEvidenceRecord:
+        """Retrieve screenshot evidence metadata for a change event."""
+        return _get_event_evidence_or_404(event_id)
+
+    @site_router.get(
+        "/api/events/{event_id}/evidence/before",
+        tags=["change-evidence"],
+    )
+    async def get_event_before_screenshot_endpoint(
+        event_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        """Serve the before-change screenshot PNG for an event."""
+        return _serve_evidence_png(event_id, "before", download)
+
+    @site_router.get(
+        "/api/events/{event_id}/evidence/after",
+        tags=["change-evidence"],
+    )
+    async def get_event_after_screenshot_endpoint(
+        event_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        """Serve the after-change screenshot PNG for an event."""
+        return _serve_evidence_png(event_id, "after", download)
+
+    @site_router.get(
+        "/api/events/{event_id}/evidence/diff",
+        tags=["change-evidence"],
+    )
+    async def get_event_diff_screenshot_endpoint(
+        event_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        """Serve the visual difference screenshot PNG for an event."""
+        return _serve_evidence_png(event_id, "diff", download)
+
+    @site_router.get(
+        "/api/dashboard/summary",
+        response_model=DashboardSummary,
+        tags=["dashboard"],
+    )
+    async def get_dashboard_summary_endpoint() -> DashboardSummary:
+        """Return aggregated counts and recent monitoring/event activity."""
+        return runtime.storage.get_dashboard_summary()
+
+    @site_router.get(
+        "/api/pages",
+        response_model=PagesOverviewResponse,
+        tags=["site-discovery"],
+    )
+    async def list_pages_overview_endpoint(
+        site_id: str | None = Query(default=None),
+        discovery_status: PageDiscoveryStatus | None = Query(default=None),
+        search: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> PagesOverviewResponse:
+        """List discovered pages across sites with monitoring, snapshot, and event summaries."""
+        if site_id is not None:
+            _validate_safe_id(site_id, "site_id")
+        total, pages = runtime.storage.list_pages_overview(
+            site_id=site_id,
+            discovery_status=discovery_status,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return PagesOverviewResponse(
+            total=total,
+            limit=limit,
+            offset=offset,
+            pages=pages,
+        )
+
+    @site_router.delete(
+        "/api/sites/{site_id}",
+        response_model=SiteDeleteResponse,
+        tags=["site-discovery"],
+    )
+    async def delete_site_endpoint(site_id: str) -> SiteDeleteResponse:
+        """Delete a registered website and all related monitoring data and artifacts."""
+        _validate_safe_id(site_id, "site_id")
+        if runtime.storage.get_site(site_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        site_target_ids = [
+            p.monitor_target_id
+            for p in runtime.storage.list_discovered_pages(site_id)
+            if p.monitor_target_id
+        ]
+        deleted = await _run_coordinated_mutation(
+            site_id=site_id,
+            target_ids=site_target_ids,
+            fn=lambda: runtime.storage.delete_site(site_id),
+        )
+        if deleted is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        return SiteDeleteResponse(
+            status="deleted",
+            site_id=site_id,
+            deleted_pages=deleted["deleted_pages"],
+            deleted_targets=deleted["deleted_targets"],
+            deleted_snapshots=deleted["deleted_snapshots"],
+            deleted_events=deleted["deleted_events"],
+            deleted_evidence=deleted["deleted_evidence"],
+        )
+
+    @site_router.delete(
+        "/api/pages/{page_id}",
+        response_model=PageDeleteResponse,
+        tags=["site-discovery"],
+    )
+    async def delete_page_endpoint(page_id: str) -> PageDeleteResponse:
+        """Delete a discovered page, safely coordinating any active monitoring check."""
+        _validate_safe_id(page_id, "page_id")
+        page = runtime.storage.get_discovered_page(page_id)
+        if page is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Discovered page '{page_id}' not found.",
+            )
+        active_task = runtime._discovery_tasks_by_site.get(page.site_id)
+        if active_task is not None and not active_task.done():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete a page while discovery is actively running for its website.",
+            )
+
+        if page.monitor_target_id:
+            async with runtime.service._get_target_lock(page.monitor_target_id):
+                deleted = runtime.storage.delete_discovered_page(page_id)
+        else:
+            deleted = runtime.storage.delete_discovered_page(page_id)
+
+        if deleted is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Discovered page '{page_id}' not found.",
+            )
+        return PageDeleteResponse(
+            status="deleted",
+            page_id=page_id,
+            deleted_snapshots=deleted["deleted_snapshots"],
+            deleted_events=deleted["deleted_events"],
+            deleted_evidence=deleted["deleted_evidence"],
+        )
+
+    @site_router.post(
+        "/api/monitoring/clear",
+        response_model=MonitoringClearResponse,
+        tags=["dashboard"],
+    )
+    async def clear_monitoring_data_endpoint(
+        payload: MonitoringClearRequest,
+    ) -> MonitoringClearResponse:
+        """Clear monitoring data (all or one selected website) without touching executions.db."""
+        if payload.scope == "site":
+            if not payload.site_id:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="site_id is required when scope is 'site'.",
+                )
+            _validate_safe_id(payload.site_id, "site_id")
+            if runtime.storage.get_site(payload.site_id) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Registered site '{payload.site_id}' not found.",
+                )
+            target_ids = [
+                p.monitor_target_id
+                for p in runtime.storage.list_discovered_pages(payload.site_id)
+                if p.monitor_target_id
+            ]
+        else:
+            target_ids = None
+
+        counts = await _run_coordinated_mutation(
+            site_id=payload.site_id if payload.scope == "site" else None,
+            target_ids=target_ids,
+            fn=lambda: runtime.storage.clear_monitoring_data(
+                site_id=payload.site_id if payload.scope == "site" else None,
+                delete_registered_sites=payload.delete_registered_sites,
+            ),
+        )
+        return MonitoringClearResponse(
+            status="cleared",
+            scope=payload.scope,
+            site_id=payload.site_id if payload.scope == "site" else None,
+            deleted_sites=counts["deleted_sites"],
+            deleted_pages=counts["deleted_pages"],
+            deleted_targets=counts["deleted_targets"],
+            deleted_snapshots=counts["deleted_snapshots"],
+            deleted_events=counts["deleted_events"],
+            deleted_evidence=counts["deleted_evidence"],
+            deleted_artifact_dirs=counts["deleted_artifact_dirs"],
+            capture_db_preserved=True,
+        )
+
+    @site_router.post(
+        "/api/pages/{page_id}/capture",
+        response_model=ManualSnapshotCaptureResponse,
+        tags=["dom-snapshots"],
+    )
+    async def capture_page_snapshot_endpoint(page_id: str) -> ManualSnapshotCaptureResponse:
+        """Capture a snapshot for a discovered page using the Playwright monitoring pipeline."""
+        _validate_safe_id(page_id, "page_id")
+        page = runtime.storage.get_discovered_page(page_id)
+        if page is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Discovered page '{page_id}' not found.",
+            )
+        site = runtime.storage.get_site(page.site_id)
+        if site is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Parent site '{page.site_id}' not found.",
+            )
+
+        target_id = page.monitor_target_id
+        target = runtime.storage.get_target(target_id) if target_id else None
+        if target is None:
+            existing_target = runtime.storage.get_target_by_url(page.url)
+            if existing_target is not None:
+                target = existing_target
+            else:
+                target = runtime.service.register_target(
+                    MonitorTargetConfig(
+                        url=page.url,
+                        name=page.title or page.url,
+                        interval_preset="custom",
+                        custom_interval_seconds=site.monitor_interval_seconds,
+                        allow_private_urls=site.allow_private_urls,
+                        enabled=True,
+                    )
+                )
+            runtime.storage.link_page_target(page_id, target.target_id)
+
+        async with runtime.get_semaphore():
+            try:
+                check_record = await runtime.service.run_check(target.target_id)
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+
+        latest_snap = runtime.storage.get_latest_page_snapshot(page_id)
+        matched_event_id: str | None = None
+        if latest_snap is not None and check_record.status == "changed":
+            recent_events = runtime.storage.list_change_events(page_id=page_id, limit=5, offset=0)
+            for ev in recent_events:
+                if ev.current_snapshot_id == latest_snap.snapshot_id:
+                    matched_event_id = ev.event_id
+                    break
+
+        return ManualSnapshotCaptureResponse(
+            capture_status=check_record.status,
+            page_id=page_id,
+            site_id=page.site_id,
+            target_id=target.target_id,
+            url=check_record.url,
+            final_url=check_record.final_url or check_record.url,
+            page_title=check_record.page_title or page.title or check_record.url,
+            captured_at=latest_snap.captured_at if latest_snap else check_record.checked_at,
+            snapshot_id=latest_snap.snapshot_id if latest_snap else None,
+            version_number=latest_snap.version_number if latest_snap else None,
+            page_hash=latest_snap.page_hash if latest_snap else None,
+            meaningful_changes_detected=check_record.status == "changed",
+            event_id=matched_event_id,
+            duration_seconds=check_record.duration_seconds,
+            error_details=check_record.error_details,
+        )
+
+    @site_router.get(
+        "/api/snapshots/{snapshot_id}/screenshot",
+        tags=["dom-snapshots"],
+    )
+    async def get_snapshot_screenshot_endpoint(
+        snapshot_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        """Serve the stored PNG screenshot associated with a Phase 3 page snapshot."""
+        _validate_safe_id(snapshot_id, "snapshot_id")
+        snap = runtime.storage.get_page_snapshot_by_id(snapshot_id)
+        if snap is None or not snap.screenshot_path:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Screenshot not available for snapshot '{snapshot_id}'.",
+            )
+        storage_root = runtime.storage.settings.storage_dir.resolve()
+        targets_root = (storage_root / "targets").resolve()
+        resolved = runtime.storage.resolve_artifact_path(snap.screenshot_path).resolve()
+        if (
+            resolved == targets_root
+            or not resolved.is_relative_to(targets_root)
+            or resolved.suffix.lower() != ".png"
+            or not resolved.is_file()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Screenshot file missing for snapshot '{snapshot_id}'.",
+            )
+        headers = (
+            {"Content-Disposition": f'attachment; filename="snapshot_{snap.version_number}.png"'}
+            if download
+            else None
+        )
+        return FileResponse(resolved, media_type="image/png", headers=headers)
+
+    @site_router.get(
+        "/api/events/{event_id}/comparison",
+        response_model=EventComparisonResponse,
+        tags=["change-events"],
+    )
+    async def get_event_comparison_endpoint(event_id: str) -> EventComparisonResponse:
+        """Return structured HTML/DOM, component, entity, and layout comparison for a change event."""
+        _validate_safe_id(event_id, "event_id")
+        event = runtime.storage.get_change_event(event_id)
+        if event is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Change event '{event_id}' not found.",
+            )
+        prev_snap = runtime.storage.get_page_snapshot_by_id(event.previous_snapshot_id)
+        curr_snap = runtime.storage.get_page_snapshot_by_id(event.current_snapshot_id)
+        if prev_snap is None or curr_snap is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or both snapshots referenced by this change event no longer exist.",
+            )
+
+        merkle_diff = compare_merkle_hashes(prev_snap, curr_snap)
+        entity_changes = compare_structured_entities(prev_snap, curr_snap)
+        layout_diff = detect_layout_changes(
+            prev_snap,
+            curr_snap,
+            position_threshold_px=runtime.settings.layout_position_threshold_px,
+            size_threshold_px=runtime.settings.layout_size_threshold_px,
+            major_shift_ratio=runtime.settings.layout_major_shift_ratio,
+        )
+
+        prev_dom_text = ""
+        curr_dom_text = ""
+        try:
+            prev_dom_text = str(runtime.storage.load_normalized_dom(prev_snap).get("normalized_dom") or "")
+        except OSError:
+            prev_dom_text = ""
+        try:
+            curr_dom_text = str(runtime.storage.load_normalized_dom(curr_snap).get("normalized_dom") or "")
+        except OSError:
+            curr_dom_text = ""
+
+        prev_lines = prev_dom_text.splitlines()
+        curr_lines = curr_dom_text.splitlines()
+        unified = list(
+            difflib.unified_diff(
+                prev_lines,
+                curr_lines,
+                fromfile=f"snapshot_v{prev_snap.version_number}",
+                tofile=f"snapshot_v{curr_snap.version_number}",
+                lineterm="",
+                n=2,
+            )
+        )[:300]
+
+        elem_diff = merkle_diff.get("element_diff") or {}
+        added_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("added_elements", [])[:40]],
+            *[{"source": "layout", **x} for x in layout_diff.get("added_elements", [])[:40]],
+        ]
+        removed_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("removed_elements", [])[:40]],
+            *[{"source": "layout", **x} for x in layout_diff.get("removed_elements", [])[:40]],
+        ]
+        modified_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("modified_elements", [])[:40]],
+        ]
+
+        return EventComparisonResponse(
+            event=event,
+            previous_snapshot_id=prev_snap.snapshot_id,
+            current_snapshot_id=curr_snap.snapshot_id,
+            previous_version_number=prev_snap.version_number,
+            current_version_number=curr_snap.version_number,
+            previous_captured_at=prev_snap.captured_at,
+            current_captured_at=curr_snap.captured_at,
+            previous_page_hash=prev_snap.page_hash,
+            current_page_hash=curr_snap.page_hash,
+            previous_components=prev_snap.components,
+            current_components=curr_snap.components,
+            added_sections=list(merkle_diff.get("added_sections", [])),
+            removed_sections=list(merkle_diff.get("removed_sections", [])),
+            changed_sections=list(merkle_diff.get("changed_sections", [])),
+            added_elements=added_elems,
+            removed_elements=removed_elems,
+            modified_elements=modified_elems,
+            entity_changes=entity_changes,
+            layout_diff=layout_diff,
+            previous_dom_snippet=prev_dom_text[:12000],
+            current_dom_snippet=curr_dom_text[:12000],
+            unified_dom_diff=unified,
+        )
+
+    return site_router
+
+
 router = create_monitor_router()
+site_router = create_site_router()

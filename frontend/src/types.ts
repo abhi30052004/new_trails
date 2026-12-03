@@ -341,3 +341,368 @@ export interface MonitorDeleteResponse {
   status: string;
   target_id: string;
 }
+
+export type SiteStatus = "registered" | "discovering" | "completed" | "failed";
+export type PageDiscoveryStatus = "discovered" | "failed";
+
+export interface SiteRegisterPayload {
+  url: string;
+  name?: string;
+  max_pages?: number;
+  monitor_interval_seconds?: number;
+}
+
+export interface RegisteredSite {
+  site_id: string;
+  name: string;
+  base_url: string;
+  domain: string;
+  status: SiteStatus;
+  max_pages: number;
+  monitor_interval_seconds: number;
+  allow_private_urls: boolean | null;
+  pages_discovered: number;
+  pages_failed: number;
+  pages_monitored: number;
+  discovery_started_at: string | null;
+  discovery_completed_at: string | null;
+  discovery_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SiteListResponse {
+  total: number;
+  sites: RegisteredSite[];
+}
+
+export interface SiteDiscoveryPayload {
+  max_pages?: number;
+  monitor_interval_seconds?: number;
+  register_for_monitoring?: boolean;
+  background?: boolean;
+}
+
+export interface SiteDiscoveryStatus {
+  site_id: string;
+  status: SiteStatus;
+  pages_discovered: number;
+  pages_failed: number;
+  pages_monitored: number;
+  max_pages: number;
+  monitor_interval_seconds: number;
+  discovery_started_at: string | null;
+  discovery_completed_at: string | null;
+  error_details: string | null;
+}
+
+export interface DiscoveredPageRecord {
+  page_id: string;
+  site_id: string;
+  url: string;
+  title: string;
+  crawl_depth: number;
+  discovery_status: PageDiscoveryStatus;
+  http_status: number | null;
+  error_details: string | null;
+  monitor_target_id: string | null;
+  discovered_at: string;
+  updated_at: string;
+}
+
+export interface DiscoveredPagesResponse {
+  site_id: string;
+  total: number;
+  pages: DiscoveredPageRecord[];
+}
+
+export interface PageOverviewRecord {
+  page_id: string;
+  site_id: string;
+  site_name: string;
+  site_base_url: string;
+  url: string;
+  title: string;
+  crawl_depth: number;
+  discovery_status: PageDiscoveryStatus;
+  http_status: number | null;
+  error_details: string | null;
+  monitor_target_id: string | null;
+  monitoring_enabled: boolean;
+  interval_seconds: number | null;
+  last_checked_at: string | null;
+  next_run_at: string | null;
+  last_check_status: MonitorCheckStatus | null;
+  last_check_error: string | null;
+  latest_page_hash: string | null;
+  snapshot_count: number;
+  event_count: number;
+  last_event_at: string | null;
+  discovered_at: string;
+}
+
+export interface PagesOverviewResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  pages: PageOverviewRecord[];
+}
+
+export interface PageSnapshotSummary {
+  snapshot_id: string;
+  site_id: string | null;
+  page_id: string;
+  target_id: string;
+  version_number: number;
+  url: string;
+  final_url: string;
+  page_title: string;
+  captured_at: string;
+  viewport: Record<string, number>;
+  page_hash: string;
+  dom_content_hash: string;
+  dom_structure_hash: string;
+  component_count: number;
+  entity_counts: Record<string, number>;
+  layout_count: number;
+  is_baseline: boolean;
+}
+
+export interface ExtractedComponent {
+  component_id: string;
+  component_type: string;
+  label: string;
+  tag: string;
+  selector_hint: string;
+  order_index: number;
+  parent_component_id: string | null;
+  entity_count: number;
+  section_hash?: string;
+}
+
+export interface LayoutElementMetadata {
+  selector: string;
+  stable_id: string | null;
+  element_type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  parent_component: string;
+}
+
+export interface ElementHashEntry {
+  element_id: string;
+  component_id: string;
+  element_type: string;
+  hash: string;
+}
+
+export interface PageSnapshotRecord extends PageSnapshotSummary {
+  section_hashes: Record<string, string>;
+  element_hashes: ElementHashEntry[];
+  components: ExtractedComponent[];
+  entities: Record<string, Record<string, unknown>[]>;
+  layout: LayoutElementMetadata[];
+}
+
+export interface PageSnapshotsHistoryResponse {
+  page_id: string;
+  total: number;
+  snapshots: PageSnapshotSummary[];
+}
+
+export interface PageComponentsResponse {
+  page_id: string;
+  snapshot_id: string;
+  version_number: number;
+  page_hash: string;
+  components: ExtractedComponent[];
+  entities: Record<string, Record<string, unknown>[]>;
+  layout: LayoutElementMetadata[];
+}
+
+export interface PageHashesResponse {
+  page_id: string;
+  snapshot_id: string;
+  version_number: number;
+  captured_at: string;
+  page_hash: string;
+  dom_content_hash: string;
+  dom_structure_hash: string;
+  section_hashes: Record<string, string>;
+  element_hashes: ElementHashEntry[];
+}
+
+export type EventSeverity = "minor" | "moderate" | "major" | "critical";
+export type EventStatus = "new" | "acknowledged" | "resolved" | "ignored";
+export type EventEvidenceStatus = "none" | "pending" | "ready" | "partial_missing_before" | "failed";
+export type EvidenceStatus = "ready" | "partial_missing_before" | "failed";
+export type CaptureMode = "full_page" | "viewport";
+
+export interface ChangeEventRecord {
+  event_id: string;
+  site_id: string | null;
+  page_id: string;
+  target_id: string;
+  previous_snapshot_id: string;
+  current_snapshot_id: string;
+  change_category: string;
+  severity: EventSeverity;
+  classification_reason: string;
+  changed_component: string;
+  changed_entities: Record<string, unknown>[];
+  before_values: Record<string, unknown>;
+  after_values: Record<string, unknown>;
+  detected_at: string;
+  status: EventStatus;
+  evidence_status: EventEvidenceStatus;
+  evidence_id: string | null;
+  updated_at: string;
+}
+
+export interface ChangeEventListResponse {
+  total: number;
+  events: ChangeEventRecord[];
+}
+
+export interface ChangeEvidenceRecord {
+  evidence_id: string;
+  event_id: string;
+  site_id: string | null;
+  page_id: string;
+  target_id: string;
+  previous_snapshot_id: string;
+  current_snapshot_id: string;
+  before_screenshot_path: string | null;
+  after_screenshot_path: string | null;
+  diff_screenshot_path: string | null;
+  capture_mode: CaptureMode;
+  viewport_width: number;
+  viewport_height: number;
+  page_url: string;
+  final_url: string;
+  difference_percentage: number | null;
+  changed_regions: ChangedRegion[];
+  difference_summary: Record<string, unknown>;
+  captured_at: string;
+  evidence_status: EvidenceStatus;
+  error_details: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MonitorHealthResponse {
+  status: string;
+  database_connected: boolean;
+  database_path: string;
+  scheduler: {
+    running: boolean;
+    poll_interval_seconds: number;
+  };
+}
+
+export interface DashboardSummary {
+  total_sites: number;
+  discovering_sites: number;
+  total_discovered_pages: number;
+  total_failed_pages: number;
+  total_targets: number;
+  active_targets: number;
+  total_events: number;
+  events_by_severity: Record<string, number>;
+  events_by_status: Record<string, number>;
+  recent_checks: MonitorCheckRecord[];
+  recent_events: ChangeEventRecord[];
+  recent_errors: MonitorCheckRecord[];
+}
+
+export interface MonitoringClearRequest {
+  scope: "all" | "site";
+  site_id?: string | null;
+  delete_registered_sites?: boolean;
+}
+
+export interface MonitoringClearResponse {
+  status: string;
+  scope: "all" | "site";
+  site_id: string | null;
+  deleted_sites: number;
+  deleted_pages: number;
+  deleted_targets: number;
+  deleted_snapshots: number;
+  deleted_events: number;
+  deleted_evidence: number;
+  deleted_artifact_dirs: number;
+  capture_db_preserved: boolean;
+}
+
+export interface SiteDeleteResponse {
+  status: string;
+  site_id: string;
+  deleted_pages: number;
+  deleted_targets: number;
+  deleted_snapshots: number;
+  deleted_events: number;
+  deleted_evidence: number;
+}
+
+export interface PageDeleteResponse {
+  status: string;
+  page_id: string;
+  deleted_snapshots: number;
+  deleted_events: number;
+  deleted_evidence: number;
+}
+
+export interface ManualSnapshotCaptureResponse {
+  capture_status: string;
+  page_id: string;
+  site_id: string;
+  target_id: string;
+  url: string;
+  final_url: string;
+  page_title: string;
+  captured_at: string;
+  snapshot_id: string | null;
+  version_number: number | null;
+  page_hash: string | null;
+  meaningful_changes_detected: boolean;
+  event_id: string | null;
+  duration_seconds: number;
+  error_details: string | null;
+}
+
+export interface EventComparisonResponse {
+  event: ChangeEventRecord;
+  previous_snapshot_id: string;
+  current_snapshot_id: string;
+  previous_version_number: number;
+  current_version_number: number;
+  previous_captured_at: string;
+  current_captured_at: string;
+  previous_page_hash: string;
+  current_page_hash: string;
+  previous_components: ExtractedComponent[];
+  current_components: ExtractedComponent[];
+  added_sections: string[];
+  removed_sections: string[];
+  changed_sections: string[];
+  added_elements: Record<string, unknown>[];
+  removed_elements: Record<string, unknown>[];
+  modified_elements: Record<string, unknown>[];
+  entity_changes: Record<string, unknown>[];
+  layout_diff: {
+    has_layout_changes?: boolean;
+    major_structural_change?: boolean;
+    position_changes?: Record<string, unknown>[];
+    size_changes?: Record<string, unknown>[];
+    visibility_changes?: Record<string, unknown>[];
+    added_elements?: Record<string, unknown>[];
+    removed_elements?: Record<string, unknown>[];
+  };
+  previous_dom_snippet: string;
+  current_dom_snippet: string;
+  unified_dom_diff: string[];
+}

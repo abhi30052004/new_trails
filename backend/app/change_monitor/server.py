@@ -15,7 +15,9 @@ from .api import (
     _get_version_by_id,
     _validate_safe_id,
     create_monitor_router,
+    create_site_router,
     router as default_monitor_router,
+    site_router as default_site_router,
 )
 from .monitor import ChangeMonitorService, MonitorScheduler
 from .storage import MonitorSettings, MonitorStorage
@@ -86,15 +88,23 @@ def create_monitor_app(
         CORSMiddleware,
         allow_origins=ALLOWED_CORS_ORIGINS,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
     if service is None and scheduler is None and settings is None:
         monitor_app.include_router(default_monitor_router)
+        monitor_app.include_router(default_site_router)
     else:
         monitor_app.include_router(
             create_monitor_router(
+                service=service,
+                scheduler=scheduler,
+                settings=resolved_settings,
+            )
+        )
+        monitor_app.include_router(
+            create_site_router(
                 service=service,
                 scheduler=scheduler,
                 settings=resolved_settings,

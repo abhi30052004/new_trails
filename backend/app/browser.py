@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import suppress
 from types import TracebackType
 from urllib.parse import urljoin, urlparse
@@ -13,12 +14,18 @@ from playwright.async_api import (
     Locator,
     Page,
     Playwright,
+    Response,
     Route,
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
 
-from .config import validate_http_url
+from .config import (
+    DEFAULT_DOM_WAIT_MS,
+    DEFAULT_NAVIGATION_TIMEOUT_MS,
+    DEFAULT_PAGE_INIT_WAIT_MS,
+    validate_http_url,
+)
 
 COOKIE_REJECT_OR_ESSENTIAL_SELECTORS: tuple[str, ...] = (
     "#onetrust-reject-all-handler",
@@ -55,6 +62,22 @@ PROMO_CLOSE_SELECTORS: tuple[str, ...] = (
 )
 
 
+HOST_VALIDATION_CACHE_TTL_S = 60.0
+HOST_VALIDATION_CACHE_MAX_ENTRIES = 512
+
+
+def _build_desktop_user_agent(browser: Browser) -> str:
+    """Build a standard desktop Chrome User-Agent matching the launched browser major version."""
+    raw_version = getattr(browser, "version", "") or ""
+    major = raw_version.split(".", 1)[0] if raw_version else ""
+    chrome_major = major if major.isdigit() else "131"
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{chrome_major}.0.0.0 Safari/537.36"
+    )
+
+
 class BrowserSession:
     """Async context manager managing a Playwright Chromium browser session."""
 
@@ -64,15 +87,22 @@ class BrowserSession:
         viewport_width: int = 1440,
         viewport_height: int = 900,
         allow_private_urls: bool = False,
+        user_agent: str | None = None,
+        default_timeout_ms: int | None = None,
     ) -> None:
         self.headless = headless
         self.viewport_width = viewport_width
         self.viewport_height = viewport_height
         self.allow_private_urls = allow_private_urls
+        self.user_agent = user_agent
+        self.default_timeout_ms = default_timeout_ms
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self.page: Page | None = None
+        self._host_validation_cache: dict[tuple[str, int], tuple[float, str | None]] = {}
+        self._inflight_host_checks: dict[tuple[str, int], asyncio.Task[str | None]] = {}
+        self.last_blocked_error: str | None = None
 
     async def _launch_browser(self) -> Browser:
         """Launch Playwright Chromium, falling back to installed Chrome/Edge channels if needed."""
@@ -90,30 +120,116 @@ class BrowserSession:
                     )
             raise
 
+    async def _validate_host_cached(self, req_url: str, host_key: tuple[str, int]) -> str | None:
+        """Validate a parsed HTTP/HTTPS URL once per host/port within the session TTL."""
+        now = time.monotonic()
+        cached = self._host_validation_cache.get(host_key)
+        if cached is not None:
+            expires_at, err_msg = cached
+            if now < expires_at:
+                return err_msg
+            self._host_validation_cache.pop(host_key, None)
+
+        task = self._inflight_host_checks.get(host_key)
+        if task is None:
+            async def _check() -> str | None:
+                try:
+                    await asyncio.to_thread(
+                        validate_http_url,
+                        req_url,
+                        allow_private=self.allow_private_urls,
+                    )
+                    err_msg: str | None = None
+                except ValueError as exc:
+                    err_msg = str(exc)
+
+                if len(self._host_validation_cache) >= HOST_VALIDATION_CACHE_MAX_ENTRIES:
+                    self._host_validation_cache.clear()
+                self._host_validation_cache[host_key] = (
+                    time.monotonic() + HOST_VALIDATION_CACHE_TTL_S,
+                    err_msg,
+                )
+                return err_msg
+
+            task = asyncio.create_task(_check())
+            self._inflight_host_checks[host_key] = task
+
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self._inflight_host_checks.get(host_key) is task:
+                self._inflight_host_checks.pop(host_key, None)
+
     async def _guard_network_route(self, route: Route) -> None:
         """Validate every outbound browser network request (documents and subresources) against SSRF."""
         req_url = route.request.url
         scheme = req_url.split(":", 1)[0].lower() if ":" in req_url else ""
         if scheme in {"data", "blob", "about"}:
-            await route.continue_()
+            with suppress(Exception):
+                await route.continue_()
             return
+
+        parsed = urlparse(req_url)
         try:
-            await asyncio.to_thread(
-                validate_http_url,
-                req_url,
-                allow_private=self.allow_private_urls,
-            )
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
         except ValueError:
-            await route.abort("blockedbyclient")
+            port = None
+
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or not parsed.hostname
+            or port is None
+        ):
+            if (
+                route.request.is_navigation_request()
+                and self.page is not None
+                and route.request.frame == self.page.main_frame
+            ):
+                self.last_blocked_error = f"Blocked invalid URL '{req_url}'."
+            with suppress(Exception):
+                await route.abort("blockedbyclient")
             return
-        await route.continue_()
+
+        host_key = (parsed.hostname.lower().rstrip("."), port)
+        err_msg = await self._validate_host_cached(req_url, host_key)
+        if err_msg is not None:
+            if (
+                route.request.is_navigation_request()
+                and self.page is not None
+                and route.request.frame == self.page.main_frame
+            ):
+                self.last_blocked_error = err_msg
+            with suppress(Exception):
+                await route.abort("blockedbyclient")
+            return
+
+        with suppress(Exception):
+            await route.continue_()
+
+    async def reset_page(self) -> Page:
+        """Replace a closed or wedged page within the same context while keeping the SSRF guard."""
+        assert self._context is not None
+        if self.page is not None and not self.page.is_closed():
+            with suppress(Exception):
+                await self.page.close()
+        self.page = await self._context.new_page()
+        if not self.allow_private_urls:
+            await self.page.route("**/*", self._guard_network_route)
+        return self.page
 
     async def __aenter__(self) -> BrowserSession:
         self._playwright = await async_playwright().start()
         self._browser = await self._launch_browser()
+        resolved_user_agent = self.user_agent or _build_desktop_user_agent(self._browser)
         self._context = await self._browser.new_context(
-            viewport={"width": self.viewport_width, "height": self.viewport_height}
+            viewport={"width": self.viewport_width, "height": self.viewport_height},
+            user_agent=resolved_user_agent,
+            locale="en-US",
         )
+        if self.default_timeout_ms is not None:
+            self._context.set_default_timeout(self.default_timeout_ms)
+            self._context.set_default_navigation_timeout(self.default_timeout_ms)
         self.page = await self._context.new_page()
         if not self.allow_private_urls:
             await self.page.route("**/*", self._guard_network_route)
@@ -125,6 +241,9 @@ class BrowserSession:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        for task in list(self._inflight_host_checks.values()):
+            task.cancel()
+        self._inflight_host_checks.clear()
         if self.page is not None:
             with suppress(Exception):
                 await self.page.close()
@@ -142,16 +261,38 @@ class BrowserSession:
 async def navigate_to_url(
     page: Page,
     url: str,
-    timeout_ms: int = 30000,
+    timeout_ms: int = DEFAULT_NAVIGATION_TIMEOUT_MS,
     *,
     allow_private_urls: bool = False,
-) -> None:
-    """Navigate to a URL and wait for DOM content and best-effort network idle."""
+    dom_wait_ms: int = DEFAULT_DOM_WAIT_MS,
+    init_wait_ms: int = DEFAULT_PAGE_INIT_WAIT_MS,
+) -> Response | None:
+    """Navigate with commit semantics, validate redirects/response, and allow bounded DOM init."""
     validate_http_url(url, allow_private=allow_private_urls)
-    await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-    validate_http_url(page.url, allow_private=allow_private_urls)
-    with suppress(PlaywrightTimeoutError):
-        await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
+    response = await page.goto(
+        url,
+        wait_until="commit",
+        timeout=timeout_ms,
+    )
+
+    landed_url = page.url or ""
+    if landed_url.startswith("chrome-error://"):
+        raise RuntimeError(f"Navigation failed with browser error page for '{url}'.")
+    if landed_url.startswith(("http://", "https://")):
+        validate_http_url(landed_url, allow_private=allow_private_urls)
+    elif response is None:
+        raise RuntimeError(f"Navigation produced no valid HTTP response for '{url}'.")
+
+    bounded_dom_wait = min(timeout_ms, max(0, dom_wait_ms))
+    if bounded_dom_wait > 0:
+        with suppress(PlaywrightTimeoutError):
+            await page.wait_for_load_state("domcontentloaded", timeout=bounded_dom_wait)
+
+    bounded_init_wait = min(timeout_ms, max(0, init_wait_ms))
+    if bounded_init_wait > 0:
+        await page.wait_for_timeout(bounded_init_wait)
+
+    return response
 
 
 async def _click_first_visible(page: Page, selectors: tuple[str, ...]) -> bool:
