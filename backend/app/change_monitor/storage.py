@@ -30,15 +30,20 @@ DEFAULT_MONITOR_STORAGE_DIR = BACKEND_DIR / "storage" / "change_monitor"
 DEFAULT_MONITOR_DB_PATH = DEFAULT_MONITOR_STORAGE_DIR / "monitor.db"
 
 IntervalPreset = Literal["15m", "1h", "1d", "custom"]
-CheckStatus = Literal["baseline_saved", "unchanged", "changed", "failed", "blocked"]
+CheckStatus = Literal["pending", "capturing", "comparing", "baseline_saved", "unchanged", "changed", "failed", "blocked"]
+ExecutionLifecycleStatus = Literal["PENDING", "CAPTURING", "COMPARING", "UNCHANGED", "CHANGED", "FAILED"]
 Tier1Decision = Literal["baseline", "no_change", "dom_only", "visual_only", "both"]
 SiteStatus = Literal["registered", "discovering", "completed", "failed"]
 PageDiscoveryStatus = Literal["discovered", "failed"]
+PagePriority = Literal["high", "medium", "low"]
 EventSeverity = Literal["minor", "moderate", "major", "critical"]
 EventStatus = Literal["new", "acknowledged", "resolved", "ignored"]
 EvidenceStatus = Literal["ready", "partial_missing_before", "failed"]
 EventEvidenceStatus = Literal["none", "pending", "ready", "partial_missing_before", "failed"]
 CaptureMode = Literal["full_page", "viewport"]
+ScanCompareMode = Literal["previous_scan", "latest_baseline", "initial"]
+ScanRunStatus = Literal["running", "completed", "failed"]
+ScanPageStatus = Literal["changed", "unchanged", "failed", "baseline"]
 
 
 class DuplicateSiteError(ValueError):
@@ -125,6 +130,8 @@ class MonitorSettings(BaseModel):
     layout_position_threshold_px: int = Field(default=12, ge=0, le=500)
     layout_size_threshold_px: int = Field(default=12, ge=0, le=500)
     layout_major_shift_ratio: float = Field(default=0.35, ge=0.05, le=1.0)
+    enable_periodic_visual_check: bool = Field(default=True)
+    visual_verify_every_n_checks: int = Field(default=5, ge=1, le=100)
     severity_rules: dict[str, EventSeverity] = Field(default_factory=dict)
 
 
@@ -145,6 +152,8 @@ class MonitorTargetConfig(BaseModel):
     confirm_noise: bool = True
     noise_confirm_delay_ms: int = Field(default=1200, ge=0, le=15000)
     allow_private_urls: bool | None = None
+    priority: PagePriority = "medium"
+    initial_next_run_at: str | None = None
     enabled: bool = True
 
     @field_validator("url")
@@ -179,8 +188,11 @@ class MonitorTarget(BaseModel):
     confirm_noise: bool
     noise_confirm_delay_ms: int
     allow_private_urls: bool | None = None
+    priority: PagePriority = "medium"
+    initial_next_run_at: str | None = None
     enabled: bool = True
     latest_version: int = 0
+    active_baseline_version: int | None = None
     last_checked_at: str | None = None
     next_run_at: str | None = None
     created_at: str
@@ -247,15 +259,23 @@ class MonitorVersionRecord(BaseModel):
 
 
 class MonitorCheckRecord(BaseModel):
-    """Execution record for a single monitoring check (unchanged, changed, or failed)."""
+    """Execution record for a single monitoring check (pending, capturing, comparing, unchanged, changed, or failed)."""
 
     check_id: str
     target_id: str
     checked_at: str
-    duration_seconds: float
+    started_at: str | None = None
+    completed_at: str | None = None
+    duration_seconds: float = 0.0
     status: CheckStatus
+    execution_status: ExecutionLifecycleStatus = "UNCHANGED"
+    capture_status: str = "completed"
+    comparison_status: str = "completed"
+    screenshot_generation_status: str = "not_run"
     baseline_version_number: int | None = None
     new_version_number: int | None = None
+    baseline_snapshot_id: str | None = None
+    new_snapshot_id: str | None = None
     url: str
     final_url: str | None = None
     page_title: str | None = None
@@ -263,6 +283,7 @@ class MonitorCheckRecord(BaseModel):
     tier1_decision: Tier1Decision | None = None
     ssim_score: float | None = None
     visual_diff_ratio: float | None = None
+    change_categories: list[str] = Field(default_factory=list)
     change_classifications: list[str] = Field(default_factory=list)
     changed_regions: list[ChangedRegion] = Field(default_factory=list)
     semantic_changes: list[SemanticChange] = Field(default_factory=list)
@@ -325,6 +346,7 @@ class DiscoveredPageRecord(BaseModel):
     url: str
     title: str
     crawl_depth: int
+    priority: PagePriority = "medium"
     discovery_status: PageDiscoveryStatus
     http_status: int | None = None
     error_details: str | None = None
@@ -373,12 +395,16 @@ class PageSnapshotSummary(BaseModel):
     page_hash: str
     dom_content_hash: str
     dom_structure_hash: str
+    resources_hash: str = ""
+    visual_hash: str = ""
+    api_hash: str = ""
     normalized_dom_path: str
     screenshot_path: str | None = None
     component_count: int = 0
     entity_counts: dict[str, int] = Field(default_factory=dict)
     layout_count: int = 0
     is_baseline: bool = False
+    is_active_baseline: bool = False
 
 
 class PageSnapshotRecord(PageSnapshotSummary):
@@ -389,6 +415,8 @@ class PageSnapshotRecord(PageSnapshotSummary):
     components: list[dict[str, Any]] = Field(default_factory=list)
     entities: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     layout: list[dict[str, Any]] = Field(default_factory=list)
+    resources: dict[str, Any] = Field(default_factory=dict)
+    api_data: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ChangeEventRecord(BaseModel):
@@ -437,6 +465,8 @@ class ChangeEvidenceRecord(BaseModel):
     difference_summary: dict[str, Any] = Field(default_factory=dict)
     captured_at: str
     evidence_status: EvidenceStatus
+    evidence_policy: str = "full"
+    screenshot_generation_status: str = "full_before_after_diff"
     error_details: str | None = None
     created_at: str
     updated_at: str
@@ -458,6 +488,7 @@ class PageOverviewRecord(BaseModel):
     url: str
     title: str
     crawl_depth: int
+    priority: PagePriority = "medium"
     discovery_status: PageDiscoveryStatus
     http_status: int | None = None
     error_details: str | None = None
@@ -467,6 +498,8 @@ class PageOverviewRecord(BaseModel):
     last_checked_at: str | None = None
     next_run_at: str | None = None
     last_check_status: CheckStatus | None = None
+    last_execution_status: ExecutionLifecycleStatus | None = None
+    last_screenshot_generation_status: str | None = None
     last_check_error: str | None = None
     latest_page_hash: str | None = None
     snapshot_count: int = 0
@@ -492,6 +525,97 @@ class DashboardSummary(BaseModel):
     recent_errors: list[MonitorCheckRecord] = Field(default_factory=list)
 
 
+class ScanStartRequest(BaseModel):
+    """Request payload to start a scan-based website monitoring run."""
+
+    url: str
+    max_pages: int = Field(default=10, ge=1, le=200)
+    compare_against: ScanCompareMode = "previous_scan"
+    include_summary: bool = True
+    include_screenshots: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def _clean_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Website URL cannot be empty.")
+        return cleaned
+
+
+class ScanRunRecord(BaseModel):
+    """Persisted scan run summary shown in Scan History and Scan Details."""
+
+    scan_id: str
+    scan_number: int
+    site_id: str | None = None
+    url: str
+    max_pages: int
+    compare_against: ScanCompareMode
+    include_summary: bool = True
+    include_screenshots: bool = True
+    status: ScanRunStatus = "running"
+    baseline_description: str = ""
+    pages_scanned: int = 0
+    changed_count: int = 0
+    unchanged_count: int = 0
+    failed_count: int = 0
+    started_at: str
+    completed_at: str | None = None
+    previous_captured_at: str | None = None
+    current_captured_at: str | None = None
+    error_details: str | None = None
+
+
+class ScanPageResultRecord(BaseModel):
+    """Per-page outcome, diff summary, and evidence links for a scan run."""
+
+    result_id: str
+    scan_id: str
+    page_id: str | None = None
+    target_id: str | None = None
+    url: str
+    title: str = ""
+    result_status: ScanPageStatus = "unchanged"
+    check_id: str | None = None
+    previous_snapshot_id: str | None = None
+    current_snapshot_id: str | None = None
+    event_id: str | None = None
+    previous_version_number: int | None = None
+    current_version_number: int | None = None
+    content_change_count: int = 0
+    visual_change_count: int = 0
+    change_categories: list[str] = Field(default_factory=list)
+    category_flags: dict[str, bool] = Field(default_factory=dict)
+    summary_lines: list[str] = Field(default_factory=list)
+    change_details: list[dict[str, Any]] = Field(default_factory=list)
+    screenshot_generation_status: str = "not_run"
+    severity: str | None = None
+    previous_captured_at: str | None = None
+    current_captured_at: str | None = None
+    comparison_label: str = ""
+    before_screenshot_url: str | None = None
+    after_screenshot_url: str | None = None
+    diff_screenshot_url: str | None = None
+    snapshot_screenshot_url: str | None = None
+    error_details: str | None = None
+    detected_at: str | None = None
+
+
+class ScanListResponse(BaseModel):
+    """Response payload for GET /api/scans."""
+
+    total: int
+    scans: list[ScanRunRecord]
+
+
+class ScanDetailResponse(BaseModel):
+    """Response payload for GET /api/scans/{scan_id}."""
+
+    scan: ScanRunRecord
+    pages: list[ScanPageResultRecord]
+
+
 CREATE_MONITOR_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS monitor_targets (
     target_id TEXT PRIMARY KEY,
@@ -509,8 +633,10 @@ CREATE TABLE IF NOT EXISTS monitor_targets (
     confirm_noise INTEGER NOT NULL,
     noise_confirm_delay_ms INTEGER NOT NULL,
     allow_private_urls INTEGER,
+    priority TEXT NOT NULL DEFAULT 'medium',
     enabled INTEGER NOT NULL,
     latest_version INTEGER NOT NULL DEFAULT 0,
+    active_baseline_version INTEGER,
     last_checked_at TEXT,
     next_run_at TEXT,
     created_at TEXT NOT NULL,
@@ -564,6 +690,15 @@ CREATE TABLE IF NOT EXISTS monitor_checks (
     ocr_findings TEXT NOT NULL,
     noise_filtered_count INTEGER NOT NULL DEFAULT 0,
     error_details TEXT,
+    execution_status TEXT NOT NULL DEFAULT 'UNCHANGED',
+    started_at TEXT,
+    completed_at TEXT,
+    capture_status TEXT NOT NULL DEFAULT 'completed',
+    comparison_status TEXT NOT NULL DEFAULT 'completed',
+    screenshot_generation_status TEXT NOT NULL DEFAULT 'not_run',
+    baseline_snapshot_id TEXT,
+    new_snapshot_id TEXT,
+    change_categories TEXT NOT NULL DEFAULT '[]',
     FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE
 );
 
@@ -594,6 +729,7 @@ CREATE TABLE IF NOT EXISTS discovered_pages (
     url TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     crawl_depth INTEGER NOT NULL DEFAULT 0,
+    priority TEXT NOT NULL DEFAULT 'medium',
     discovery_status TEXT NOT NULL DEFAULT 'discovered',
     http_status INTEGER,
     error_details TEXT,
@@ -628,9 +764,15 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
     components_json TEXT NOT NULL,
     entities_json TEXT NOT NULL,
     layout_json TEXT NOT NULL,
+    resources_hash TEXT NOT NULL DEFAULT '',
+    visual_hash TEXT NOT NULL DEFAULT '',
+    api_hash TEXT NOT NULL DEFAULT '',
+    resources_json TEXT NOT NULL DEFAULT '{}',
+    api_data_json TEXT NOT NULL DEFAULT '[]',
     normalized_dom_path TEXT NOT NULL,
     screenshot_path TEXT,
     is_baseline INTEGER NOT NULL DEFAULT 0,
+    is_active_baseline INTEGER NOT NULL DEFAULT 0,
     UNIQUE(target_id, version_number),
     FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE
 );
@@ -698,6 +840,8 @@ CREATE TABLE IF NOT EXISTS change_evidence (
     difference_summary_json TEXT NOT NULL,
     captured_at TEXT NOT NULL,
     evidence_status TEXT NOT NULL,
+    evidence_policy TEXT NOT NULL DEFAULT 'full',
+    screenshot_generation_status TEXT NOT NULL DEFAULT 'full_before_after_diff',
     error_details TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -713,6 +857,72 @@ CREATE INDEX IF NOT EXISTS idx_change_evidence_target
     ON change_evidence(target_id, captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_change_evidence_page
     ON change_evidence(page_id, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_evidence_site
+    ON change_evidence(site_id);
+CREATE INDEX IF NOT EXISTS idx_page_snapshots_site
+    ON page_snapshots(site_id);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    scan_id TEXT PRIMARY KEY,
+    scan_number INTEGER NOT NULL,
+    site_id TEXT,
+    url TEXT NOT NULL,
+    max_pages INTEGER NOT NULL DEFAULT 10,
+    compare_against TEXT NOT NULL DEFAULT 'previous_scan',
+    include_summary INTEGER NOT NULL DEFAULT 1,
+    include_screenshots INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'running',
+    baseline_description TEXT NOT NULL DEFAULT '',
+    pages_scanned INTEGER NOT NULL DEFAULT 0,
+    changed_count INTEGER NOT NULL DEFAULT 0,
+    unchanged_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    previous_captured_at TEXT,
+    current_captured_at TEXT,
+    error_details TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_runs_number
+    ON scan_runs(scan_number DESC);
+
+CREATE TABLE IF NOT EXISTS scan_page_results (
+    result_id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL,
+    page_id TEXT,
+    target_id TEXT,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    result_status TEXT NOT NULL DEFAULT 'unchanged',
+    check_id TEXT,
+    previous_snapshot_id TEXT,
+    current_snapshot_id TEXT,
+    event_id TEXT,
+    previous_version_number INTEGER,
+    current_version_number INTEGER,
+    content_change_count INTEGER NOT NULL DEFAULT 0,
+    visual_change_count INTEGER NOT NULL DEFAULT 0,
+    change_categories_json TEXT NOT NULL DEFAULT '[]',
+    category_flags_json TEXT NOT NULL DEFAULT '{}',
+    summary_lines_json TEXT NOT NULL DEFAULT '[]',
+    change_details_json TEXT NOT NULL DEFAULT '[]',
+    screenshot_generation_status TEXT NOT NULL DEFAULT 'not_run',
+    severity TEXT,
+    previous_captured_at TEXT,
+    current_captured_at TEXT,
+    comparison_label TEXT NOT NULL DEFAULT '',
+    before_screenshot_url TEXT,
+    after_screenshot_url TEXT,
+    diff_screenshot_url TEXT,
+    snapshot_screenshot_url TEXT,
+    error_details TEXT,
+    detected_at TEXT,
+    FOREIGN KEY(scan_id) REFERENCES scan_runs(scan_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_page_results_scan
+    ON scan_page_results(scan_id);
 """
 
 
@@ -748,11 +958,66 @@ class MonitorStorage:
             snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(page_snapshots)").fetchall()}
             if "screenshot_path" not in snap_cols:
                 conn.execute("ALTER TABLE page_snapshots ADD COLUMN screenshot_path TEXT;")
+            if "resources_hash" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN resources_hash TEXT NOT NULL DEFAULT '';")
+            if "visual_hash" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN visual_hash TEXT NOT NULL DEFAULT '';")
+            if "resources_json" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}';")
+            if "api_hash" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN api_hash TEXT NOT NULL DEFAULT '';")
+            if "api_data_json" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN api_data_json TEXT NOT NULL DEFAULT '[]';")
+            if "is_active_baseline" not in snap_cols:
+                conn.execute("ALTER TABLE page_snapshots ADD COLUMN is_active_baseline INTEGER NOT NULL DEFAULT 0;")
+            target_cols = {r["name"] for r in conn.execute("PRAGMA table_info(monitor_targets)").fetchall()}
+            if "active_baseline_version" not in target_cols:
+                conn.execute("ALTER TABLE monitor_targets ADD COLUMN active_baseline_version INTEGER;")
+            if "priority" not in target_cols:
+                conn.execute("ALTER TABLE monitor_targets ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';")
+            dp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(discovered_pages)").fetchall()}
+            if "priority" not in dp_cols:
+                conn.execute("ALTER TABLE discovered_pages ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';")
             event_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_events)").fetchall()}
             if "evidence_status" not in event_cols:
                 conn.execute("ALTER TABLE change_events ADD COLUMN evidence_status TEXT NOT NULL DEFAULT 'none';")
             if "evidence_id" not in event_cols:
                 conn.execute("ALTER TABLE change_events ADD COLUMN evidence_id TEXT;")
+            ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_evidence)").fetchall()}
+            if "evidence_policy" not in ev_cols:
+                conn.execute("ALTER TABLE change_evidence ADD COLUMN evidence_policy TEXT NOT NULL DEFAULT 'full';")
+            if "screenshot_generation_status" not in ev_cols:
+                conn.execute("ALTER TABLE change_evidence ADD COLUMN screenshot_generation_status TEXT NOT NULL DEFAULT 'full_before_after_diff';")
+            check_cols = {r["name"] for r in conn.execute("PRAGMA table_info(monitor_checks)").fetchall()}
+            for col_name, col_ddl in (
+                ("execution_status", "TEXT NOT NULL DEFAULT 'UNCHANGED'"),
+                ("started_at", "TEXT"),
+                ("completed_at", "TEXT"),
+                ("capture_status", "TEXT NOT NULL DEFAULT 'completed'"),
+                ("comparison_status", "TEXT NOT NULL DEFAULT 'completed'"),
+                ("screenshot_generation_status", "TEXT NOT NULL DEFAULT 'not_run'"),
+                ("baseline_snapshot_id", "TEXT"),
+                ("new_snapshot_id", "TEXT"),
+                ("change_categories", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in check_cols:
+                    conn.execute(f"ALTER TABLE monitor_checks ADD COLUMN {col_name} {col_ddl};")
+            scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_runs)").fetchall()}
+            for col_name, col_ddl in (
+                ("previous_captured_at", "TEXT"),
+                ("current_captured_at", "TEXT"),
+            ):
+                if col_name not in scan_cols:
+                    conn.execute(f"ALTER TABLE scan_runs ADD COLUMN {col_name} {col_ddl};")
+            scan_page_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_page_results)").fetchall()}
+            for col_name, col_ddl in (
+                ("severity", "TEXT"),
+                ("previous_captured_at", "TEXT"),
+                ("current_captured_at", "TEXT"),
+                ("comparison_label", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in scan_page_cols:
+                    conn.execute(f"ALTER TABLE scan_page_results ADD COLUMN {col_name} {col_ddl};")
 
     def _to_portable_path(self, path: Path) -> str:
         try:
@@ -768,6 +1033,7 @@ class MonitorStorage:
         return (self.settings.storage_dir / candidate).resolve()
 
     def _row_to_target(self, row: sqlite3.Row) -> MonitorTarget:
+        keys = row.keys()
         allow_priv = row["allow_private_urls"]
         return MonitorTarget(
             target_id=row["target_id"],
@@ -785,8 +1051,14 @@ class MonitorStorage:
             confirm_noise=bool(row["confirm_noise"]),
             noise_confirm_delay_ms=int(row["noise_confirm_delay_ms"]),
             allow_private_urls=None if allow_priv is None else bool(allow_priv),
+            priority=row["priority"] if "priority" in keys and row["priority"] else "medium",
             enabled=bool(row["enabled"]),
             latest_version=int(row["latest_version"]),
+            active_baseline_version=(
+                int(row["active_baseline_version"])
+                if "active_baseline_version" in keys and row["active_baseline_version"] is not None
+                else None
+            ),
             last_checked_at=row["last_checked_at"],
             next_run_at=row["next_run_at"],
             created_at=row["created_at"],
@@ -819,7 +1091,21 @@ class MonitorStorage:
             is_baseline=bool(row["is_baseline"]),
         )
 
+    def _infer_execution_status(status: str) -> ExecutionLifecycleStatus:
+        mapping: dict[str, ExecutionLifecycleStatus] = {
+            "pending": "PENDING",
+            "capturing": "CAPTURING",
+            "comparing": "COMPARING",
+            "changed": "CHANGED",
+            "failed": "FAILED",
+            "blocked": "FAILED",
+            "unchanged": "UNCHANGED",
+            "baseline_saved": "UNCHANGED",
+        }
+        return mapping.get(status, "UNCHANGED")
+
     def _row_to_check(self, row: sqlite3.Row) -> MonitorCheckRecord:
+        keys = row.keys()
         fps: FingerprintSet | None = None
         if row["dom_content_hash"] and row["dom_structure_hash"] and row["screenshot_phash"]:
             fps = FingerprintSet(
@@ -829,14 +1115,28 @@ class MonitorStorage:
             )
         regions_raw = _parse_json(row["changed_regions"], [])
         semantic_raw = _parse_json(row["semantic_changes"], [])
+        raw_exec_status = row["execution_status"] if "execution_status" in keys and row["execution_status"] else None
+        exec_status = raw_exec_status or self._infer_execution_status(str(row["status"]))
         return MonitorCheckRecord(
             check_id=row["check_id"],
             target_id=row["target_id"],
             checked_at=row["checked_at"],
+            started_at=row["started_at"] if "started_at" in keys else None,
+            completed_at=row["completed_at"] if "completed_at" in keys else None,
             duration_seconds=float(row["duration_seconds"]),
             status=row["status"],
+            execution_status=exec_status,
+            capture_status=row["capture_status"] if "capture_status" in keys and row["capture_status"] else "completed",
+            comparison_status=row["comparison_status"] if "comparison_status" in keys and row["comparison_status"] else "completed",
+            screenshot_generation_status=(
+                row["screenshot_generation_status"]
+                if "screenshot_generation_status" in keys and row["screenshot_generation_status"]
+                else "not_run"
+            ),
             baseline_version_number=row["baseline_version_number"],
             new_version_number=row["new_version_number"],
+            baseline_snapshot_id=row["baseline_snapshot_id"] if "baseline_snapshot_id" in keys else None,
+            new_snapshot_id=row["new_snapshot_id"] if "new_snapshot_id" in keys else None,
             url=row["url"],
             final_url=row["final_url"],
             page_title=row["page_title"],
@@ -844,6 +1144,7 @@ class MonitorStorage:
             tier1_decision=row["tier1_decision"],
             ssim_score=row["ssim_score"],
             visual_diff_ratio=row["visual_diff_ratio"],
+            change_categories=_parse_json(row["change_categories"], []) if "change_categories" in keys else [],
             change_classifications=_parse_json(row["change_classifications"], []),
             changed_regions=[ChangedRegion.model_validate(item) for item in regions_raw],
             semantic_changes=[SemanticChange.model_validate(item) for item in semantic_raw],
@@ -872,6 +1173,7 @@ class MonitorStorage:
         allow_priv_db = None if config.allow_private_urls is None else int(config.allow_private_urls)
 
         existing = self.get_target(target_id)
+        initial_next_run = config.initial_next_run_at or now
         with closing(self._connect()) as conn, conn:
             if existing is None:
                 conn.execute(
@@ -880,9 +1182,9 @@ class MonitorStorage:
                         target_id, url, domain, name, interval_preset, interval_seconds,
                         viewport_width, viewport_height, timeout_ms, wait_after_load_ms,
                         disable_animations, scroll_to_load, confirm_noise, noise_confirm_delay_ms,
-                        allow_private_urls, enabled, latest_version, last_checked_at, next_run_at,
+                        allow_private_urls, priority, enabled, latest_version, last_checked_at, next_run_at,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
                     """,
                     (
                         target_id,
@@ -900,8 +1202,9 @@ class MonitorStorage:
                         int(config.confirm_noise),
                         config.noise_confirm_delay_ms,
                         allow_priv_db,
+                        config.priority,
                         int(config.enabled),
-                        now,
+                        initial_next_run,
                         now,
                         now,
                     ),
@@ -913,7 +1216,7 @@ class MonitorStorage:
                     SET url = ?, domain = ?, name = ?, interval_preset = ?, interval_seconds = ?,
                         viewport_width = ?, viewport_height = ?, timeout_ms = ?, wait_after_load_ms = ?,
                         disable_animations = ?, scroll_to_load = ?, confirm_noise = ?,
-                        noise_confirm_delay_ms = ?, allow_private_urls = ?, enabled = ?, updated_at = ?
+                        noise_confirm_delay_ms = ?, allow_private_urls = ?, priority = ?, enabled = ?, updated_at = ?
                     WHERE target_id = ?
                     """,
                     (
@@ -931,6 +1234,7 @@ class MonitorStorage:
                         int(config.confirm_noise),
                         config.noise_confirm_delay_ms,
                         allow_priv_db,
+                        config.priority,
                         int(config.enabled),
                         now,
                         target_id,
@@ -971,7 +1275,9 @@ class MonitorStorage:
                 """
                 SELECT * FROM monitor_targets
                 WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
-                ORDER BY COALESCE(next_run_at, created_at) ASC
+                ORDER BY
+                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    COALESCE(next_run_at, created_at) ASC
                 """,
                 (cutoff,),
             ).fetchall()
@@ -1010,6 +1316,15 @@ class MonitorStorage:
                 (target_id,),
             ).fetchone()
         return self._row_to_version(row) if row is not None else None
+
+    def get_active_baseline_version(self, target_id: str) -> MonitorVersionRecord | None:
+        """Return the active comparison baseline version for a target (falling back to latest)."""
+        target = self.get_target(target_id)
+        if target is not None and target.active_baseline_version is not None:
+            explicit = self.get_version(target_id, target.active_baseline_version)
+            if explicit is not None:
+                return explicit
+        return self.get_latest_version(target_id)
 
     def get_version(self, target_id: str, version_number: int) -> MonitorVersionRecord | None:
         """Fetch a specific version number for a target."""
@@ -1060,16 +1375,17 @@ class MonitorStorage:
         """Save a new website version (baseline or meaningful change) without duplicating identical versions."""
         self.init_db()
         latest = self.get_latest_version(target_id)
+        active = self.get_active_baseline_version(target_id)
         if (
             not force
-            and latest is not None
-            and latest.fingerprints.dom_content_hash == fingerprints.dom_content_hash
-            and latest.fingerprints.dom_structure_hash == fingerprints.dom_structure_hash
-            and latest.fingerprints.screenshot_phash == fingerprints.screenshot_phash
+            and active is not None
+            and active.fingerprints.dom_content_hash == fingerprints.dom_content_hash
+            and active.fingerprints.dom_structure_hash == fingerprints.dom_structure_hash
+            and active.fingerprints.screenshot_phash == fingerprints.screenshot_phash
             and not (change_classifications or [])
             and not (changed_regions or [])
         ):
-            return latest, False
+            return active, False
 
         next_version = 1 if latest is None else latest.version_number + 1
         version_id = str(uuid.uuid4())
@@ -1135,10 +1451,10 @@ class MonitorStorage:
             conn.execute(
                 """
                 UPDATE monitor_targets
-                SET latest_version = ?, updated_at = ?
+                SET latest_version = ?, active_baseline_version = ?, updated_at = ?
                 WHERE target_id = ?
                 """,
-                (next_version, utc_now_iso(), target_id),
+                (next_version, next_version, utc_now_iso(), target_id),
             )
 
         saved = self.get_version(target_id, next_version)
@@ -1158,7 +1474,7 @@ class MonitorStorage:
         return path.read_bytes()
 
     def record_check(self, check: MonitorCheckRecord) -> MonitorCheckRecord:
-        """Persist a check metadata record without modifying website version history."""
+        """Persist or update a check execution record without modifying website version history."""
         self.init_db()
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -1168,8 +1484,40 @@ class MonitorStorage:
                     baseline_version_number, new_version_number, url, final_url, page_title,
                     dom_content_hash, dom_structure_hash, screenshot_phash, tier1_decision,
                     ssim_score, visual_diff_ratio, change_classifications, changed_regions,
-                    semantic_changes, ocr_findings, noise_filtered_count, error_details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    semantic_changes, ocr_findings, noise_filtered_count, error_details,
+                    execution_status, started_at, completed_at, capture_status,
+                    comparison_status, screenshot_generation_status,
+                    baseline_snapshot_id, new_snapshot_id, change_categories
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(check_id) DO UPDATE SET
+                    checked_at = excluded.checked_at,
+                    duration_seconds = excluded.duration_seconds,
+                    status = excluded.status,
+                    baseline_version_number = excluded.baseline_version_number,
+                    new_version_number = excluded.new_version_number,
+                    final_url = excluded.final_url,
+                    page_title = excluded.page_title,
+                    dom_content_hash = excluded.dom_content_hash,
+                    dom_structure_hash = excluded.dom_structure_hash,
+                    screenshot_phash = excluded.screenshot_phash,
+                    tier1_decision = excluded.tier1_decision,
+                    ssim_score = excluded.ssim_score,
+                    visual_diff_ratio = excluded.visual_diff_ratio,
+                    change_classifications = excluded.change_classifications,
+                    changed_regions = excluded.changed_regions,
+                    semantic_changes = excluded.semantic_changes,
+                    ocr_findings = excluded.ocr_findings,
+                    noise_filtered_count = excluded.noise_filtered_count,
+                    error_details = excluded.error_details,
+                    execution_status = excluded.execution_status,
+                    started_at = COALESCE(monitor_checks.started_at, excluded.started_at),
+                    completed_at = excluded.completed_at,
+                    capture_status = excluded.capture_status,
+                    comparison_status = excluded.comparison_status,
+                    screenshot_generation_status = excluded.screenshot_generation_status,
+                    baseline_snapshot_id = excluded.baseline_snapshot_id,
+                    new_snapshot_id = excluded.new_snapshot_id,
+                    change_categories = excluded.change_categories
                 """,
                 (
                     check.check_id,
@@ -1194,6 +1542,15 @@ class MonitorStorage:
                     json.dumps(check.ocr_findings),
                     check.noise_filtered_count,
                     check.error_details,
+                    check.execution_status,
+                    check.started_at,
+                    check.completed_at,
+                    check.capture_status,
+                    check.comparison_status,
+                    check.screenshot_generation_status,
+                    check.baseline_snapshot_id,
+                    check.new_snapshot_id,
+                    json.dumps(check.change_categories),
                 ),
             )
         return check
@@ -1276,12 +1633,14 @@ class MonitorStorage:
         )
 
     def _row_to_discovered_page(self, row: sqlite3.Row) -> DiscoveredPageRecord:
+        keys = row.keys()
         return DiscoveredPageRecord(
             page_id=row["page_id"],
             site_id=row["site_id"],
             url=row["url"],
             title=row["title"],
             crawl_depth=int(row["crawl_depth"]),
+            priority=row["priority"] if "priority" in keys and row["priority"] else "medium",
             discovery_status=row["discovery_status"],
             http_status=row["http_status"],
             error_details=row["error_details"],
@@ -1412,6 +1771,7 @@ class MonitorStorage:
         title: str,
         crawl_depth: int,
         discovery_status: PageDiscoveryStatus,
+        priority: PagePriority = "medium",
         http_status: int | None = None,
         error_details: str | None = None,
         monitor_target_id: str | None = None,
@@ -1432,10 +1792,10 @@ class MonitorStorage:
                 conn.execute(
                     """
                     INSERT INTO discovered_pages (
-                        page_id, site_id, url, title, crawl_depth,
+                        page_id, site_id, url, title, crawl_depth, priority,
                         discovery_status, http_status, error_details,
                         monitor_target_id, discovered_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         page_id,
@@ -1443,6 +1803,7 @@ class MonitorStorage:
                         normalized_url,
                         clean_title,
                         crawl_depth,
+                        priority,
                         discovery_status,
                         http_status,
                         error_details,
@@ -1458,6 +1819,7 @@ class MonitorStorage:
                     UPDATE discovered_pages
                     SET title = ?,
                         crawl_depth = MIN(crawl_depth, ?),
+                        priority = ?,
                         discovery_status = ?,
                         http_status = ?,
                         error_details = ?,
@@ -1468,6 +1830,7 @@ class MonitorStorage:
                     (
                         clean_title or existing["title"],
                         crawl_depth,
+                        priority,
                         discovery_status,
                         http_status,
                         error_details,
@@ -1484,14 +1847,17 @@ class MonitorStorage:
         return self._row_to_discovered_page(row)
 
     def list_discovered_pages(self, site_id: str) -> list[DiscoveredPageRecord]:
-        """List discovered pages for a website ordered by crawl depth and discovery time."""
+        """List discovered pages for a website ordered by priority, crawl depth, and discovery time."""
         self.init_db()
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM discovered_pages
                 WHERE site_id = ?
-                ORDER BY crawl_depth ASC, discovered_at ASC
+                ORDER BY
+                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    crawl_depth ASC,
+                    discovered_at ASC
                 """,
                 (site_id,),
             ).fetchall()
@@ -1552,9 +1918,12 @@ class MonitorStorage:
         return None
 
     def _row_to_page_snapshot(self, row: sqlite3.Row) -> PageSnapshotRecord:
+        keys = row.keys()
         components = _parse_json(row["components_json"], [])
         entities = _parse_json(row["entities_json"], {})
         layout = _parse_json(row["layout_json"], [])
+        resources = _parse_json(row["resources_json"], {}) if "resources_json" in keys else {}
+        api_data = _parse_json(row["api_data_json"], []) if "api_data_json" in keys else []
         section_hashes = _parse_json(row["section_hashes_json"], {})
         element_hashes = _parse_json(row["element_hashes_json"], [])
         entity_counts = {
@@ -1577,22 +1946,42 @@ class MonitorStorage:
             page_hash=row["page_hash"],
             dom_content_hash=row["dom_content_hash"],
             dom_structure_hash=row["dom_structure_hash"],
+            resources_hash=row["resources_hash"] if "resources_hash" in keys and row["resources_hash"] else "",
+            visual_hash=row["visual_hash"] if "visual_hash" in keys and row["visual_hash"] else "",
+            api_hash=row["api_hash"] if "api_hash" in keys and row["api_hash"] else "",
             normalized_dom_path=row["normalized_dom_path"],
-            screenshot_path=row["screenshot_path"] if "screenshot_path" in row.keys() else None,
+            screenshot_path=row["screenshot_path"] if "screenshot_path" in keys else None,
             component_count=len(components),
             entity_counts=entity_counts,
             layout_count=len(layout),
             is_baseline=bool(row["is_baseline"]),
+            is_active_baseline=(
+                bool(row["is_active_baseline"])
+                if "is_active_baseline" in keys and row["is_active_baseline"] is not None
+                else False
+            ),
             section_hashes=section_hashes,
             element_hashes=element_hashes,
             components=components,
             entities=entities,
             layout=layout,
+            resources=resources if isinstance(resources, dict) else {},
+            api_data=api_data if isinstance(api_data, list) else [],
         )
 
     def _row_to_page_snapshot_summary(self, row: sqlite3.Row) -> PageSnapshotSummary:
         full = self._row_to_page_snapshot(row)
         return PageSnapshotSummary.model_validate(full.model_dump())
+
+    def count_checks(self, target_id: str) -> int:
+        """Return total executed checks recorded for a monitoring target."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM monitor_checks WHERE target_id = ?",
+                (target_id,),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
 
     def save_page_snapshot(
         self,
@@ -1606,14 +1995,26 @@ class MonitorStorage:
         captured_at: str,
         processed: dict[str, Any],
         screenshot_path: str | None = None,
+        raw_html: str | None = None,
         force: bool = False,
     ) -> tuple[PageSnapshotRecord, bool]:
         """Save a baseline or changed Phase 3 page snapshot, avoiding duplicate identical snapshots."""
         self.init_db()
         latest = self.get_latest_page_snapshot(target_id)
+        active = self.get_active_baseline_page_snapshot(target_id)
         page_hash = str(processed["page_hash"])
-        if not force and latest is not None and latest.page_hash == page_hash:
-            return latest, False
+        resources_hash = str(processed.get("resources_hash") or "")
+        visual_hash = str(processed.get("visual_hash") or "")
+        api_hash = str(processed.get("api_hash") or "")
+        if (
+            not force
+            and active is not None
+            and active.page_hash == page_hash
+            and active.resources_hash == resources_hash
+            and active.visual_hash == visual_hash
+            and active.api_hash == api_hash
+        ):
+            return active, False
 
         next_version = 1 if latest is None else latest.version_number + 1
         snapshot_id = str(uuid.uuid4())
@@ -1625,8 +2026,11 @@ class MonitorStorage:
         dom_payload = {
             "url": processed.get("url", final_url),
             "page_title": processed.get("page_title", page_title),
+            "html": raw_html or "",
             "normalized_dom": processed.get("normalized_dom", ""),
             "legacy_snapshot": processed.get("legacy_snapshot", {}),
+            "resources": processed.get("resources", {}),
+            "api_data": processed.get("api_data", []),
         }
         dom_file.write_bytes(
             gzip.compress(
@@ -1638,16 +2042,21 @@ class MonitorStorage:
 
         with closing(self._connect()) as conn, conn:
             conn.execute(
+                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = ?",
+                (target_id,),
+            )
+            conn.execute(
                 """
                 INSERT INTO page_snapshots (
                     snapshot_id, site_id, page_id, target_id, version_number,
                     url, final_url, page_title, captured_at,
                     viewport_width, viewport_height,
                     page_hash, dom_content_hash, dom_structure_hash,
+                    resources_hash, visual_hash, api_hash,
                     section_hashes_json, element_hashes_json,
-                    components_json, entities_json, layout_json,
-                    normalized_dom_path, screenshot_path, is_baseline
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    components_json, entities_json, layout_json, resources_json, api_data_json,
+                    normalized_dom_path, screenshot_path, is_baseline, is_active_baseline
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
                 (
                     snapshot_id,
@@ -1664,11 +2073,16 @@ class MonitorStorage:
                     page_hash,
                     str(processed["dom_content_hash"]),
                     str(processed["dom_structure_hash"]),
+                    resources_hash,
+                    visual_hash,
+                    api_hash,
                     json.dumps(processed.get("section_hashes", {}), ensure_ascii=False),
                     json.dumps(processed.get("element_hashes", []), ensure_ascii=False),
                     json.dumps(processed.get("components", []), ensure_ascii=False),
                     json.dumps(processed.get("entities", {}), ensure_ascii=False),
                     json.dumps(processed.get("layout", []), ensure_ascii=False),
+                    json.dumps(processed.get("resources", {}), ensure_ascii=False),
+                    json.dumps(processed.get("api_data", []), ensure_ascii=False),
                     dom_rel,
                     screenshot_path,
                     int(is_baseline),
@@ -1701,6 +2115,65 @@ class MonitorStorage:
                 (page_or_target_id, page_or_target_id),
             ).fetchone()
         return self._row_to_page_snapshot(row) if row is not None else None
+
+    def get_active_baseline_page_snapshot(self, page_or_target_id: str) -> PageSnapshotRecord | None:
+        """Fetch the active comparison baseline Phase 3 snapshot, falling back to the latest snapshot."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM page_snapshots
+                WHERE (page_id = ? OR target_id = ?) AND is_active_baseline = 1
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (page_or_target_id, page_or_target_id),
+            ).fetchone()
+        if row is not None:
+            return self._row_to_page_snapshot(row)
+        return self.get_latest_page_snapshot(page_or_target_id)
+
+    def restore_page_baseline(
+        self,
+        page_or_target_id: str,
+        snapshot_id: str,
+    ) -> tuple[PageSnapshotRecord, int | None]:
+        """Set a historical snapshot version as the active baseline without deleting history."""
+        self.init_db()
+        resolved = self.resolve_page_or_target(page_or_target_id)
+        if resolved is None:
+            raise KeyError(f"Page '{page_or_target_id}' not found.")
+        _, resolved_page_id, resolved_target_id = resolved
+        target_snap = self.get_page_snapshot_by_id(snapshot_id)
+        if target_snap is None or (
+            target_snap.page_id != resolved_page_id and target_snap.target_id != resolved_target_id
+        ):
+            raise KeyError(f"Snapshot '{snapshot_id}' not found for page '{page_or_target_id}'.")
+
+        prev_active = self.get_active_baseline_page_snapshot(target_snap.target_id)
+        prev_active_ver = prev_active.version_number if prev_active is not None else None
+
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = ?",
+                (target_snap.target_id,),
+            )
+            conn.execute(
+                "UPDATE page_snapshots SET is_active_baseline = 1 WHERE snapshot_id = ?",
+                (target_snap.snapshot_id,),
+            )
+            conn.execute(
+                """
+                UPDATE monitor_targets
+                SET active_baseline_version = ?, updated_at = ?
+                WHERE target_id = ?
+                """,
+                (target_snap.version_number, utc_now_iso(), target_snap.target_id),
+            )
+
+        restored = self.get_page_snapshot_by_id(snapshot_id)
+        assert restored is not None
+        return restored, prev_active_ver
 
     def get_page_snapshot_by_id(self, snapshot_id: str) -> PageSnapshotRecord | None:
         """Fetch a single stored Phase 3 snapshot by snapshot_id."""
@@ -1950,6 +2423,7 @@ class MonitorStorage:
             raise
 
     def _row_to_change_evidence(self, row: sqlite3.Row) -> ChangeEvidenceRecord:
+        keys = row.keys()
         regions_raw = _parse_json(row["changed_regions_json"], [])
         return ChangeEvidenceRecord(
             evidence_id=row["evidence_id"],
@@ -1972,6 +2446,12 @@ class MonitorStorage:
             difference_summary=_parse_json(row["difference_summary_json"], {}),
             captured_at=row["captured_at"],
             evidence_status=row["evidence_status"],
+            evidence_policy=row["evidence_policy"] if "evidence_policy" in keys and row["evidence_policy"] else "full",
+            screenshot_generation_status=(
+                row["screenshot_generation_status"]
+                if "screenshot_generation_status" in keys and row["screenshot_generation_status"]
+                else "full_before_after_diff"
+            ),
             error_details=row["error_details"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -2023,6 +2503,9 @@ class MonitorStorage:
         changed_regions: list[dict[str, Any]],
         difference_summary: dict[str, Any],
         evidence_status: EvidenceStatus,
+        reuse_before_screenshot_path: str | None = None,
+        evidence_policy: str = "full",
+        screenshot_generation_status: str = "full_before_after_diff",
         error_details: str | None = None,
     ) -> ChangeEvidenceRecord:
         """Persist evidence files under targets/<target_id>/evidence/<event_id>/ and metadata in SQLite."""
@@ -2040,7 +2523,7 @@ class MonitorStorage:
             / event.event_id
         )
 
-        before_rel: str | None = None
+        before_rel: str | None = reuse_before_screenshot_path
         after_rel: str | None = None
         diff_rel: str | None = None
         if before_png is not None:
@@ -2067,9 +2550,10 @@ class MonitorStorage:
                     capture_mode, viewport_width, viewport_height,
                     page_url, final_url, difference_percentage,
                     changed_regions_json, difference_summary_json,
-                    captured_at, evidence_status, error_details,
+                    captured_at, evidence_status, evidence_policy,
+                    screenshot_generation_status, error_details,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     evidence_id,
@@ -2092,6 +2576,8 @@ class MonitorStorage:
                     json.dumps(difference_summary, ensure_ascii=False),
                     captured_at,
                     evidence_status,
+                    evidence_policy,
+                    screenshot_generation_status,
                     error_details,
                     now,
                     now,
@@ -2163,6 +2649,16 @@ class MonitorStorage:
                         ORDER BY mc.checked_at DESC LIMIT 1
                     ) AS last_check_status,
                     (
+                        SELECT mc.execution_status FROM monitor_checks mc
+                        WHERE mc.target_id = dp.monitor_target_id
+                        ORDER BY mc.checked_at DESC LIMIT 1
+                    ) AS last_execution_status,
+                    (
+                        SELECT mc.screenshot_generation_status FROM monitor_checks mc
+                        WHERE mc.target_id = dp.monitor_target_id
+                        ORDER BY mc.checked_at DESC LIMIT 1
+                    ) AS last_screenshot_generation_status,
+                    (
                         SELECT mc.error_details FROM monitor_checks mc
                         WHERE mc.target_id = dp.monitor_target_id
                         ORDER BY mc.checked_at DESC LIMIT 1
@@ -2203,6 +2699,7 @@ class MonitorStorage:
                 url=row["url"],
                 title=row["title"],
                 crawl_depth=int(row["crawl_depth"]),
+                priority=row["priority"] if "priority" in row.keys() and row["priority"] else "medium",
                 discovery_status=row["discovery_status"],
                 http_status=row["http_status"],
                 error_details=row["error_details"],
@@ -2212,6 +2709,17 @@ class MonitorStorage:
                 last_checked_at=row["last_checked_at"],
                 next_run_at=row["next_run_at"],
                 last_check_status=row["last_check_status"],
+                last_execution_status=(
+                    row["last_execution_status"]
+                    if "last_execution_status" in row.keys() and row["last_execution_status"]
+                    else None
+                ),
+                last_screenshot_generation_status=(
+                    row["last_screenshot_generation_status"]
+                    if "last_screenshot_generation_status" in row.keys()
+                    and row["last_screenshot_generation_status"]
+                    else None
+                ),
                 last_check_error=row["last_check_error"],
                 latest_page_hash=row["latest_page_hash"],
                 snapshot_count=int(row["snapshot_count"] or 0),
@@ -2317,6 +2825,9 @@ class MonitorStorage:
         """Safely remove stored artifact directories and files inside storage_dir/targets."""
         targets_root = (self.settings.storage_dir / "targets").resolve()
         removed = 0
+        removed_prefixes: tuple[str, ...] = tuple(
+            f"targets/{tid}/" for tid in target_ids if tid
+        )
         for target_id in target_ids:
             if not target_id:
                 continue
@@ -2331,6 +2842,9 @@ class MonitorStorage:
 
         for raw_path in extra_paths or set():
             if not raw_path:
+                continue
+            normalized_raw = raw_path.replace("\\", "/").lstrip("/")
+            if removed_prefixes and normalized_raw.startswith(removed_prefixes):
                 continue
             resolved = self.resolve_artifact_path(raw_path).resolve()
             if (
@@ -2403,8 +2917,15 @@ class MonitorStorage:
             del_sites = conn.execute("DELETE FROM registered_sites WHERE site_id = ?", (site_id,)).rowcount
 
             del_targets = 0
-            for tid in removable_targets:
-                del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+            if removable_targets:
+                placeholders = ",".join("?" for _ in removable_targets)
+                del_targets = int(
+                    conn.execute(
+                        f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
+                        tuple(removable_targets),
+                    ).rowcount
+                    or 0
+                )
 
         removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
         return {
@@ -2461,8 +2982,15 @@ class MonitorStorage:
             del_pages = conn.execute("DELETE FROM discovered_pages WHERE page_id = ?", (page_id,)).rowcount
 
             del_targets = 0
-            for tid in removable_targets:
-                del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+            if removable_targets:
+                placeholders = ",".join("?" for _ in removable_targets)
+                del_targets = int(
+                    conn.execute(
+                        f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
+                        tuple(removable_targets),
+                    ).rowcount
+                    or 0
+                )
 
         removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
         return {
@@ -2538,8 +3066,15 @@ class MonitorStorage:
                 del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = ?", (site_id,)).rowcount
                 del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = ?", (site_id,)).rowcount
                 del_targets = 0
-                for tid in removable_targets:
-                    del_targets += conn.execute("DELETE FROM monitor_targets WHERE target_id = ?", (tid,)).rowcount
+                if removable_targets:
+                    placeholders = ",".join("?" for _ in removable_targets)
+                    del_targets = int(
+                        conn.execute(
+                            f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
+                            tuple(removable_targets),
+                        ).rowcount
+                        or 0
+                    )
 
                 conn.execute(
                     """
@@ -2565,14 +3100,16 @@ class MonitorStorage:
                 "deleted_artifact_dirs": removed_dirs,
             }
 
-        # Clear all monitoring data across the monitoring SQLite store.
+        # Clear all monitoring data across the monitoring SQLite store in leaf-to-root FK order.
         with closing(self._connect()) as conn, conn:
             del_evidence = conn.execute("DELETE FROM change_evidence").rowcount
             del_events = conn.execute("DELETE FROM change_events").rowcount
+            del_scan_pages = conn.execute("DELETE FROM scan_page_results").rowcount
+            del_scans = conn.execute("DELETE FROM scan_runs").rowcount
             del_snapshots = conn.execute("DELETE FROM page_snapshots").rowcount
+            del_versions = conn.execute("DELETE FROM monitor_versions").rowcount
+            del_checks = conn.execute("DELETE FROM monitor_checks").rowcount
             del_pages = conn.execute("DELETE FROM discovered_pages").rowcount
-            conn.execute("DELETE FROM monitor_versions")
-            conn.execute("DELETE FROM monitor_checks")
             del_targets = conn.execute("DELETE FROM monitor_targets").rowcount
             if delete_registered_sites:
                 del_sites = conn.execute("DELETE FROM registered_sites").rowcount
@@ -2594,18 +3131,314 @@ class MonitorStorage:
         removed_dirs = 0
         if targets_root.is_dir():
             for child in list(targets_root.iterdir()):
-                if child.is_dir() and child.is_relative_to(targets_root):
-                    shutil.rmtree(child, ignore_errors=True)
-                    removed_dirs += 1
-                elif child.is_file() and child.is_relative_to(targets_root):
-                    child.unlink(missing_ok=True)
+                try:
+                    if child.is_dir() and child.is_relative_to(targets_root):
+                        shutil.rmtree(child, ignore_errors=True)
+                        removed_dirs += 1
+                    elif child.is_file() and child.is_relative_to(targets_root):
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
         return {
             "deleted_sites": int(del_sites or 0),
             "deleted_pages": int(del_pages or 0),
             "deleted_targets": int(del_targets or 0),
             "deleted_snapshots": int(del_snapshots or 0),
+            "deleted_versions": int(del_versions or 0),
+            "deleted_checks": int(del_checks or 0),
             "deleted_events": int(del_events or 0),
             "deleted_evidence": int(del_evidence or 0),
+            "deleted_scans": int(del_scans or 0),
+            "deleted_scan_pages": int(del_scan_pages or 0),
             "deleted_artifact_dirs": removed_dirs,
         }
+
+    def get_site_by_base_url(self, url: str) -> RegisteredSite | None:
+        """Fetch an existing registered site matching normalized base_url."""
+        self.init_db()
+        norm = normalize_http_url(url) or url.strip()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM registered_sites WHERE base_url = ? LIMIT 1",
+                (norm,),
+            ).fetchone()
+            if row is None:
+                return None
+            counts = self._get_site_counts(conn, row["site_id"])
+            return self._row_to_site(row, counts)
+
+    def _row_to_scan_run(self, row: sqlite3.Row) -> ScanRunRecord:
+        keys = row.keys()
+        return ScanRunRecord(
+            scan_id=row["scan_id"],
+            scan_number=int(row["scan_number"]),
+            site_id=row["site_id"],
+            url=row["url"],
+            max_pages=int(row["max_pages"]),
+            compare_against=row["compare_against"],
+            include_summary=bool(row["include_summary"]),
+            include_screenshots=bool(row["include_screenshots"]),
+            status=row["status"],
+            baseline_description=row["baseline_description"] or "",
+            pages_scanned=int(row["pages_scanned"] or 0),
+            changed_count=int(row["changed_count"] or 0),
+            unchanged_count=int(row["unchanged_count"] or 0),
+            failed_count=int(row["failed_count"] or 0),
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+            previous_captured_at=row["previous_captured_at"] if "previous_captured_at" in keys else None,
+            current_captured_at=row["current_captured_at"] if "current_captured_at" in keys else None,
+            error_details=row["error_details"],
+        )
+
+    def _row_to_scan_page_result(self, row: sqlite3.Row) -> ScanPageResultRecord:
+        keys = row.keys()
+        return ScanPageResultRecord(
+            result_id=row["result_id"],
+            scan_id=row["scan_id"],
+            page_id=row["page_id"],
+            target_id=row["target_id"],
+            url=row["url"],
+            title=row["title"] or "",
+            result_status=row["result_status"],
+            check_id=row["check_id"],
+            previous_snapshot_id=row["previous_snapshot_id"],
+            current_snapshot_id=row["current_snapshot_id"],
+            event_id=row["event_id"],
+            previous_version_number=row["previous_version_number"],
+            current_version_number=row["current_version_number"],
+            content_change_count=int(row["content_change_count"] or 0),
+            visual_change_count=int(row["visual_change_count"] or 0),
+            change_categories=_parse_json(row["change_categories_json"], []),
+            category_flags=_parse_json(row["category_flags_json"], {}),
+            summary_lines=_parse_json(row["summary_lines_json"], []),
+            change_details=_parse_json(row["change_details_json"], []),
+            screenshot_generation_status=row["screenshot_generation_status"] or "not_run",
+            severity=row["severity"] if "severity" in keys else None,
+            previous_captured_at=row["previous_captured_at"] if "previous_captured_at" in keys else None,
+            current_captured_at=row["current_captured_at"] if "current_captured_at" in keys else None,
+            comparison_label=(row["comparison_label"] or "") if "comparison_label" in keys else "",
+            before_screenshot_url=row["before_screenshot_url"],
+            after_screenshot_url=row["after_screenshot_url"],
+            diff_screenshot_url=row["diff_screenshot_url"],
+            snapshot_screenshot_url=row["snapshot_screenshot_url"],
+            error_details=row["error_details"],
+            detected_at=row["detected_at"],
+        )
+
+    def create_scan_run(
+        self,
+        *,
+        url: str,
+        max_pages: int,
+        compare_against: ScanCompareMode,
+        include_summary: bool,
+        include_screenshots: bool,
+        site_id: str | None = None,
+        baseline_description: str = "",
+    ) -> ScanRunRecord:
+        """Create a new scan run entry with sequential scan_number."""
+        self.init_db()
+        scan_id = str(uuid.uuid4())
+        started_at = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            max_row = conn.execute("SELECT COALESCE(MAX(scan_number), 0) AS m FROM scan_runs").fetchone()
+            scan_number = int(max_row["m"] or 0) + 1
+            conn.execute(
+                """
+                INSERT INTO scan_runs (
+                    scan_id, scan_number, site_id, url, max_pages, compare_against,
+                    include_summary, include_screenshots, status, baseline_description,
+                    pages_scanned, changed_count, unchanged_count, failed_count,
+                    started_at, completed_at, error_details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, 0, ?, NULL, NULL)
+                """,
+                (
+                    scan_id,
+                    scan_number,
+                    site_id,
+                    url,
+                    max_pages,
+                    compare_against,
+                    int(include_summary),
+                    int(include_screenshots),
+                    baseline_description,
+                    started_at,
+                ),
+            )
+        created = self.get_scan_run(scan_id)
+        assert created is not None
+        return created
+
+    def update_scan_run(
+        self,
+        scan_id: str,
+        *,
+        site_id: str | None = None,
+        status: ScanRunStatus | None = None,
+        baseline_description: str | None = None,
+        pages_scanned: int | None = None,
+        changed_count: int | None = None,
+        unchanged_count: int | None = None,
+        failed_count: int | None = None,
+        completed_at: str | None = None,
+        previous_captured_at: str | None = None,
+        current_captured_at: str | None = None,
+        error_details: str | None = None,
+    ) -> ScanRunRecord | None:
+        """Update scan run progress, counts, or terminal state."""
+        self.init_db()
+        updates: list[str] = []
+        params: list[Any] = []
+        for col, val in (
+            ("site_id", site_id),
+            ("status", status),
+            ("baseline_description", baseline_description),
+            ("pages_scanned", pages_scanned),
+            ("changed_count", changed_count),
+            ("unchanged_count", unchanged_count),
+            ("failed_count", failed_count),
+            ("completed_at", completed_at),
+            ("previous_captured_at", previous_captured_at),
+            ("current_captured_at", current_captured_at),
+            ("error_details", error_details),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+        if not updates:
+            return self.get_scan_run(scan_id)
+        params.append(scan_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(f"UPDATE scan_runs SET {', '.join(updates)} WHERE scan_id = ?", tuple(params))
+        return self.get_scan_run(scan_id)
+
+    def upsert_scan_page_result(self, item: ScanPageResultRecord) -> ScanPageResultRecord:
+        """Persist or update one per-page result inside a scan run."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO scan_page_results (
+                    result_id, scan_id, page_id, target_id, url, title, result_status,
+                    check_id, previous_snapshot_id, current_snapshot_id, event_id,
+                    previous_version_number, current_version_number,
+                    content_change_count, visual_change_count,
+                    change_categories_json, category_flags_json,
+                    summary_lines_json, change_details_json,
+                    screenshot_generation_status, severity,
+                    previous_captured_at, current_captured_at, comparison_label,
+                    before_screenshot_url,
+                    after_screenshot_url, diff_screenshot_url, snapshot_screenshot_url,
+                    error_details, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(result_id) DO UPDATE SET
+                    result_status = excluded.result_status,
+                    check_id = excluded.check_id,
+                    previous_snapshot_id = excluded.previous_snapshot_id,
+                    current_snapshot_id = excluded.current_snapshot_id,
+                    event_id = excluded.event_id,
+                    previous_version_number = excluded.previous_version_number,
+                    current_version_number = excluded.current_version_number,
+                    content_change_count = excluded.content_change_count,
+                    visual_change_count = excluded.visual_change_count,
+                    change_categories_json = excluded.change_categories_json,
+                    category_flags_json = excluded.category_flags_json,
+                    summary_lines_json = excluded.summary_lines_json,
+                    change_details_json = excluded.change_details_json,
+                    screenshot_generation_status = excluded.screenshot_generation_status,
+                    severity = excluded.severity,
+                    previous_captured_at = excluded.previous_captured_at,
+                    current_captured_at = excluded.current_captured_at,
+                    comparison_label = excluded.comparison_label,
+                    before_screenshot_url = excluded.before_screenshot_url,
+                    after_screenshot_url = excluded.after_screenshot_url,
+                    diff_screenshot_url = excluded.diff_screenshot_url,
+                    snapshot_screenshot_url = excluded.snapshot_screenshot_url,
+                    error_details = excluded.error_details,
+                    detected_at = excluded.detected_at
+                """,
+                (
+                    item.result_id,
+                    item.scan_id,
+                    item.page_id,
+                    item.target_id,
+                    item.url,
+                    item.title,
+                    item.result_status,
+                    item.check_id,
+                    item.previous_snapshot_id,
+                    item.current_snapshot_id,
+                    item.event_id,
+                    item.previous_version_number,
+                    item.current_version_number,
+                    item.content_change_count,
+                    item.visual_change_count,
+                    json.dumps(item.change_categories, ensure_ascii=False),
+                    json.dumps(item.category_flags, ensure_ascii=False),
+                    json.dumps(item.summary_lines, ensure_ascii=False),
+                    json.dumps(item.change_details, ensure_ascii=False),
+                    item.screenshot_generation_status,
+                    item.severity,
+                    item.previous_captured_at,
+                    item.current_captured_at,
+                    item.comparison_label,
+                    item.before_screenshot_url,
+                    item.after_screenshot_url,
+                    item.diff_screenshot_url,
+                    item.snapshot_screenshot_url,
+                    item.error_details,
+                    item.detected_at,
+                ),
+            )
+        return item
+
+    def list_scan_runs(self, limit: int = 50) -> list[ScanRunRecord]:
+        """List scan runs ordered newest first."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM scan_runs ORDER BY scan_number DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_scan_run(r) for r in rows]
+
+    def get_scan_run(self, scan_id: str) -> ScanRunRecord | None:
+        """Fetch a single scan run record by ID."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM scan_runs WHERE scan_id = ? LIMIT 1",
+                (scan_id,),
+            ).fetchone()
+        return self._row_to_scan_run(row) if row is not None else None
+
+    def list_scan_page_results(self, scan_id: str) -> list[ScanPageResultRecord]:
+        """List per-page scan results for a scan run, changed pages first and newest detections first."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM scan_page_results
+                WHERE scan_id = ?
+                ORDER BY
+                    CASE result_status
+                        WHEN 'changed' THEN 0
+                        WHEN 'failed' THEN 1
+                        WHEN 'baseline' THEN 2
+                        ELSE 3
+                    END ASC,
+                    COALESCE(detected_at, '') DESC,
+                    title ASC
+                """,
+                (scan_id,),
+            ).fetchall()
+        return [self._row_to_scan_page_result(r) for r in rows]
+
+    def delete_scan_run(self, scan_id: str) -> bool:
+        """Remove a scan entry from Scan History without deleting snapshots or site data."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute("DELETE FROM scan_runs WHERE scan_id = ?", (scan_id,))
+            return (cur.rowcount or 0) > 0

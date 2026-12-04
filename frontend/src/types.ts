@@ -14,20 +14,20 @@ export interface CaptureOptionsPayload {
 
 export interface JourneyStepSpec {
   action:
-    | "navigate"
-    | "click"
-    | "open_menu"
-    | "select_dropdown"
-    | "expand_see_more"
-    | "read_variants"
-    | "select_storage"
-    | "select_colour"
-    | "select_plan"
-    | "select_addon"
-    | "select_insurance"
-    | "add_to_basket"
-    | "verify_state"
-    | "wait";
+  | "navigate"
+  | "click"
+  | "open_menu"
+  | "select_dropdown"
+  | "expand_see_more"
+  | "read_variants"
+  | "select_storage"
+  | "select_colour"
+  | "select_plan"
+  | "select_addon"
+  | "select_insurance"
+  | "add_to_basket"
+  | "verify_state"
+  | "wait";
   label: string;
   selector?: string;
   value?: string;
@@ -181,13 +181,25 @@ export interface SavedSite {
 }
 
 export type MonitorIntervalPreset = "15m" | "1h" | "1d" | "custom";
+export type PagePriority = "high" | "medium" | "low";
 
 export type MonitorCheckStatus =
+  | "pending"
+  | "capturing"
+  | "comparing"
   | "baseline_saved"
   | "unchanged"
   | "changed"
   | "failed"
   | "blocked";
+
+export type ExecutionLifecycleStatus =
+  | "PENDING"
+  | "CAPTURING"
+  | "COMPARING"
+  | "UNCHANGED"
+  | "CHANGED"
+  | "FAILED";
 
 export type Tier1Decision =
   | "baseline"
@@ -298,10 +310,18 @@ export interface MonitorCheckRecord {
   check_id: string;
   target_id: string;
   checked_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
   duration_seconds: number;
   status: MonitorCheckStatus;
+  execution_status?: ExecutionLifecycleStatus;
+  capture_status?: string;
+  comparison_status?: string;
+  screenshot_generation_status?: string;
   baseline_version_number: number | null;
   new_version_number: number | null;
+  baseline_snapshot_id?: string | null;
+  new_snapshot_id?: string | null;
   url: string;
   final_url: string | null;
   page_title: string | null;
@@ -309,6 +329,7 @@ export interface MonitorCheckRecord {
   tier1_decision: Tier1Decision | null;
   ssim_score: number | null;
   visual_diff_ratio: number | null;
+  change_categories?: string[];
   change_classifications: string[];
   changed_regions: ChangedRegion[];
   semantic_changes: SemanticChange[];
@@ -402,6 +423,7 @@ export interface DiscoveredPageRecord {
   url: string;
   title: string;
   crawl_depth: number;
+  priority?: PagePriority;
   discovery_status: PageDiscoveryStatus;
   http_status: number | null;
   error_details: string | null;
@@ -424,6 +446,7 @@ export interface PageOverviewRecord {
   url: string;
   title: string;
   crawl_depth: number;
+  priority?: PagePriority;
   discovery_status: PageDiscoveryStatus;
   http_status: number | null;
   error_details: string | null;
@@ -433,6 +456,8 @@ export interface PageOverviewRecord {
   last_checked_at: string | null;
   next_run_at: string | null;
   last_check_status: MonitorCheckStatus | null;
+  last_execution_status?: ExecutionLifecycleStatus | null;
+  last_screenshot_generation_status?: string | null;
   last_check_error: string | null;
   latest_page_hash: string | null;
   snapshot_count: number;
@@ -462,10 +487,14 @@ export interface PageSnapshotSummary {
   page_hash: string;
   dom_content_hash: string;
   dom_structure_hash: string;
+  resources_hash?: string;
+  visual_hash?: string;
+  api_hash?: string;
   component_count: number;
   entity_counts: Record<string, number>;
   layout_count: number;
   is_baseline: boolean;
+  is_active_baseline?: boolean;
 }
 
 export interface ExtractedComponent {
@@ -588,6 +617,8 @@ export interface ChangeEvidenceRecord {
   difference_summary: Record<string, unknown>;
   captured_at: string;
   evidence_status: EvidenceStatus;
+  evidence_policy?: string;
+  screenshot_generation_status?: string;
   error_details: string | null;
   created_at: string;
   updated_at: string;
@@ -636,6 +667,22 @@ export interface MonitoringClearResponse {
   deleted_evidence: number;
   deleted_artifact_dirs: number;
   capture_db_preserved: boolean;
+}
+
+export interface DatabaseClearResponse {
+  status: string;
+  deleted_sites: number;
+  deleted_pages: number;
+  deleted_targets: number;
+  deleted_snapshots: number;
+  deleted_versions: number;
+  deleted_checks: number;
+  deleted_events: number;
+  deleted_evidence: number;
+  deleted_scans: number;
+  deleted_scan_pages: number;
+  deleted_artifact_dirs: number;
+  database_preserved: boolean;
 }
 
 export interface SiteDeleteResponse {
@@ -702,7 +749,134 @@ export interface EventComparisonResponse {
     added_elements?: Record<string, unknown>[];
     removed_elements?: Record<string, unknown>[];
   };
+  visual_resource_diff?: Record<string, unknown>;
+  api_diff?: {
+    has_api_changes?: boolean;
+    changes?: {
+      kind?: string;
+      change_type?: string;
+      endpoint?: string;
+      path?: string;
+      field_path?: string;
+      before?: unknown;
+      after?: unknown;
+      old_value?: unknown;
+      new_value?: unknown;
+      is_price?: boolean;
+      is_availability?: boolean;
+    }[];
+    added_fields?: number;
+    removed_fields?: number;
+    modified_fields?: number;
+    endpoints_before?: number;
+    endpoints_after?: number;
+  };
   previous_dom_snippet: string;
   current_dom_snippet: string;
   unified_dom_diff: string[];
+}
+
+export interface SnapshotComparisonResponse extends Omit<EventComparisonResponse, "event"> {
+  page_id: string;
+}
+
+export interface BaselineRestoreResponse {
+  status: string;
+  page_id: string;
+  target_id: string;
+  restored_snapshot_id: string;
+  restored_version_number: number;
+  previous_active_version_number: number | null;
+}
+
+export type ScanCompareMode = "previous_scan" | "latest_baseline" | "initial";
+export type ScanRunStatus = "running" | "completed" | "failed";
+export type ScanPageStatus = "changed" | "unchanged" | "failed" | "baseline";
+
+export interface ScanStartPayload {
+  url: string;
+  max_pages: number;
+  compare_against?: ScanCompareMode;
+  include_summary?: boolean;
+  include_screenshots?: boolean;
+}
+
+export interface ScanRunRecord {
+  scan_id: string;
+  scan_number: number;
+  site_id: string | null;
+  url: string;
+  max_pages: number;
+  compare_against: ScanCompareMode;
+  include_summary: boolean;
+  include_screenshots: boolean;
+  status: ScanRunStatus;
+  baseline_description: string;
+  pages_scanned: number;
+  changed_count: number;
+  unchanged_count: number;
+  failed_count: number;
+  started_at: string;
+  completed_at: string | null;
+  previous_captured_at?: string | null;
+  current_captured_at?: string | null;
+  error_details: string | null;
+}
+
+export interface ScanPageChangeDetail {
+  category: string;
+  what: string;
+  where: string;
+  previous_value?: unknown;
+  current_value?: unknown;
+  kind?: string;
+}
+
+export interface ScanPageResultRecord {
+  result_id: string;
+  scan_id: string;
+  page_id: string | null;
+  target_id: string | null;
+  url: string;
+  title: string;
+  result_status: ScanPageStatus;
+  check_id: string | null;
+  previous_snapshot_id: string | null;
+  current_snapshot_id: string | null;
+  event_id: string | null;
+  previous_version_number: number | null;
+  current_version_number: number | null;
+  content_change_count: number;
+  visual_change_count: number;
+  change_categories: string[];
+  category_flags: {
+    text?: boolean;
+    html?: boolean;
+    image?: boolean;
+    css_visual?: boolean;
+    api?: boolean;
+  };
+  summary_lines: string[];
+  change_details: ScanPageChangeDetail[];
+  screenshot_generation_status: string;
+  severity?: string | null;
+  previous_captured_at?: string | null;
+  current_captured_at?: string | null;
+  comparison_label?: string;
+  before_screenshot_url: string | null;
+  after_screenshot_url: string | null;
+  diff_screenshot_url: string | null;
+  snapshot_screenshot_url: string | null;
+  error_details: string | null;
+  detected_at: string | null;
+}
+
+export interface ScanListResponse {
+  total: number;
+  scans: ScanRunRecord[];
+}
+
+export interface ScanDetailResponse {
+  scan: ScanRunRecord;
+  pages: ScanPageResultRecord[];
 }

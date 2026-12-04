@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
+import json
 import logging
+import re
 import sys
+import threading
 import time
 import traceback
 import uuid
-from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from PIL import Image
@@ -21,20 +25,29 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from app.browser import BrowserSession, dismiss_popups, navigate_to_url
 from app.capture import SKIPPED_LINK_EXTENSIONS, scroll_and_wait
-from app.config import is_same_site, normalize_http_url
+from app.config import is_same_site, normalize_http_url, validate_http_url
 from app.journey_engine import JourneyBlockedError, assert_safe_page_state
 
 from .analyzer import (
     analyze_semantic_dom_diff,
     analyze_visual_diff,
     classify_tier1,
+    compare_api_snapshots,
+    compare_merkle_hashes,
+    compare_structured_entities,
+    compare_visual_resources_and_styles,
     confirm_persistent_changes,
+    compute_dom_fingerprints,
     compute_fingerprints,
+    compute_phash,
     detect_layout_changes,
     detect_snapshot_changes,
+    extract_api_snapshot,
     extract_dom_snapshot,
     extract_layout_metadata,
+    extract_resource_and_style_fingerprints,
     generate_visual_diff_evidence,
+    phash_distance,
     process_dom_snapshot,
     summarize_classifications,
 )
@@ -43,14 +56,19 @@ from .storage import (
     ChangedRegion,
     ChangeEvidenceRecord,
     ChangeEventRecord,
+    FingerprintSet,
     MonitorCheckRecord,
     MonitorSettings,
     MonitorStorage,
     MonitorTarget,
     MonitorTargetConfig,
+    PagePriority,
     PageSnapshotRecord,
+    ScanPageResultRecord,
+    ScanRunRecord,
     SemanticChange,
     SiteDiscoveryStatus,
+    SiteRegisterRequest,
     compute_next_run_iso,
     utc_now_iso,
 )
@@ -133,6 +151,84 @@ LIVE_ELEMENTS_JS = """
 """
 
 
+LIVE_STYLES_JS = """
+() => {
+    const out = [];
+    const buildSel = (el) => {
+        const testId = el.getAttribute('data-testid');
+        if (testId) return `${el.tagName.toLowerCase()}[data-testid="${testId}"]`;
+        if (el.id && !/^(react-aria-|:r[0-9a-z]+:|ember\\d+|[0-9a-f]{8}-)/i.test(el.id)) {
+            return `#${el.id}`;
+        }
+        const tag = el.tagName.toLowerCase();
+        const cls = (typeof el.className === 'string' ? el.className : '')
+            .split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
+        return cls ? `${tag}.${cls}` : tag;
+    };
+    const nodes = document.querySelectorAll(
+        'body, header, nav, main, footer, section, article, aside, h1, h2, h3, p, button, a[href], img, div[class], span[class], label, input, [id], [style], [class*="hero" i], [class*="banner" i], [class*="card" i], [class*="box" i], [class*="panel" i], [class*="btn" i], [class*="product" i], [class*="price" i]'
+    );
+    const limit = Math.min(nodes.length, 220);
+    const selCounts = {};
+    let cssSig = '';
+    try {
+        const chunks = [];
+        for (const sheet of document.styleSheets) {
+            try {
+                const rules = sheet.cssRules;
+                if (!rules) continue;
+                const rLimit = Math.min(rules.length, 250);
+                for (let j = 0; j < rLimit; j++) {
+                    chunks.push(rules[j].cssText);
+                }
+            } catch (_) {
+                if (sheet.href) chunks.push(sheet.href);
+            }
+        }
+        const rawCss = chunks.join('\\n');
+        let h = 2166136261;
+        for (let k = 0; k < rawCss.length; k++) {
+            h ^= rawCss.charCodeAt(k);
+            h = Math.imul(h, 16777619);
+        }
+        cssSig = `${rawCss.length}:${(h >>> 0).toString(16)}`;
+    } catch (_) {}
+    for (let i = 0; i < limit; i++) {
+        const el = nodes[i];
+        const st = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        const tag = el.tagName.toLowerCase();
+        const baseSel = buildSel(el);
+        selCounts[baseSel] = (selCounts[baseSel] || 0) + 1;
+        const uniqueSel = selCounts[baseSel] === 1 ? baseSel : `${baseSel}::nth(${selCounts[baseSel]})`;
+        const bw = parseFloat(st.borderTopWidth || st.borderWidth || '0');
+        out.push({
+            tag: tag,
+            selector: uniqueSel,
+            color: st.color || '',
+            backgroundColor: st.backgroundColor || '',
+            borderColor: bw > 0 ? (st.borderTopColor || st.borderColor || '') : '',
+            backgroundImage: st.backgroundImage || '',
+            fontFamily: st.fontFamily || '',
+            fontSize: st.fontSize || '',
+            fontWeight: st.fontWeight || '',
+            padding: st.padding || '',
+            margin: st.margin || '',
+            width: `${Math.round(rect.width)}px`,
+            height: `${Math.round(rect.height)}px`,
+            display: st.display || '',
+            visibility: st.visibility || '',
+            opacity: st.opacity || '',
+            imgDimensions: tag === 'img' ? `${el.naturalWidth || 0}x${el.naturalHeight || 0} (${Math.round(rect.width)}x${Math.round(rect.height)})` : '',
+            currentSrc: tag === 'img' ? (el.currentSrc || el.getAttribute('src') || '') : '',
+            stylesheetRulesHash: i === 0 ? cssSig : '',
+        });
+    }
+    return out;
+}
+"""
+
+
 @dataclass(slots=True)
 class CapturedPageState:
     """Captured DOM HTML, live element bounding boxes, screenshot PNG, and page metadata."""
@@ -148,6 +244,38 @@ class CapturedPageState:
     captured_at: str
     viewport_screenshot_bytes: bytes | None = None
     has_overlay_or_fixed_state: bool = False
+    live_styles: list[dict[str, Any]] = field(default_factory=list)
+    api_responses: list[dict[str, Any]] = field(default_factory=list)
+
+
+_IGNORED_API_PATH_HINTS: tuple[str, ...] = (
+    "/auth",
+    "/login",
+    "/logout",
+    "/signin",
+    "/signup",
+    "/oauth",
+    "/token",
+    "/session",
+    "/user",
+    "/account",
+    "/profile",
+    "/cart",
+    "/checkout",
+    "/payment",
+    "/analytics",
+    "/telemetry",
+    "/metrics",
+    "/beacon",
+    "/collect",
+    "/pixel",
+    "/tracking",
+    "/sentry",
+    "/datadog",
+    "/gtag",
+)
+_MAX_PUBLIC_API_RESPONSES = 25
+_MAX_PUBLIC_API_BYTES = 262144
 
 
 CaptureCallback = Callable[
@@ -174,7 +302,12 @@ async def _disable_page_animations(page: Page) -> None:
         )
 
 
-async def _read_page_state(page: Page, target_url: str) -> CapturedPageState:
+async def _read_page_state(
+    page: Page,
+    target_url: str,
+    *,
+    capture_full_page: bool = True,
+) -> CapturedPageState:
     """Extract DOM HTML, live element coordinates, overlay state, and PNGs from an open page."""
     await assert_safe_page_state(page)
     page_title = await page.title()
@@ -183,6 +316,9 @@ async def _read_page_state(page: Page, target_url: str) -> CapturedPageState:
     live_elements: list[dict[str, Any]] = []
     with suppress(Exception):
         live_elements = await page.evaluate(LIVE_ELEMENTS_JS)
+    live_styles: list[dict[str, Any]] = []
+    with suppress(Exception):
+        live_styles = await page.evaluate(LIVE_STYLES_JS)
     has_overlay = False
     with suppress(Exception):
         has_overlay = bool(
@@ -212,7 +348,11 @@ async def _read_page_state(page: Page, target_url: str) -> CapturedPageState:
             )
         )
     viewport_bytes = await page.screenshot(full_page=False, type="png")
-    screenshot_bytes = await page.screenshot(full_page=True, type="png")
+    screenshot_bytes = (
+        await page.screenshot(full_page=True, type="png")
+        if capture_full_page
+        else viewport_bytes
+    )
     with Image.open(BytesIO(screenshot_bytes)) as im:
         width, height = im.width, im.height
     return CapturedPageState(
@@ -227,6 +367,7 @@ async def _read_page_state(page: Page, target_url: str) -> CapturedPageState:
         captured_at=utc_now_iso(),
         viewport_screenshot_bytes=viewport_bytes,
         has_overlay_or_fixed_state=has_overlay,
+        live_styles=live_styles,
     )
 
 
@@ -238,6 +379,11 @@ async def _capture_and_evaluate_with_playwright(
     baseline_fp: Any | None,
     baseline_dom: dict[str, Any] | None,
     baseline_png: bytes | None,
+    baseline_resources_hash: str | None = None,
+    baseline_viewport_phash: str | None = None,
+    baseline_api_hash: str | None = None,
+    baseline_layout: list[dict[str, Any]] | None = None,
+    force_visual_check: bool = False,
 ) -> dict[str, Any]:
     """Run capture + optional same-session noise confirmation inside one BrowserSession."""
     allow_private = (
@@ -246,6 +392,13 @@ async def _capture_and_evaluate_with_playwright(
         else target.allow_private_urls
     )
     overall_timeout_s = max(15.0, (target.timeout_ms / 1000.0) * 3.0)
+    base_site_domain = (urlparse(target.url).hostname or "").lower().removeprefix("www.")
+
+    def _is_related_public_host(resp_host: str) -> bool:
+        cleaned = resp_host.lower().removeprefix("www.")
+        if not cleaned or not base_site_domain:
+            return False
+        return cleaned == base_site_domain or cleaned.endswith(f".{base_site_domain}")
 
     async def _run() -> dict[str, Any]:
         async with BrowserSession(
@@ -258,7 +411,54 @@ async def _capture_and_evaluate_with_playwright(
             assert session.page is not None
             page = session.page
 
-            await navigate_to_url(
+            captured_api_responses: list[dict[str, Any]] = []
+            seen_api_urls: set[str] = set()
+            api_tasks: list[asyncio.Task[None]] = []
+
+            async def _collect_public_json(resp: Any) -> None:
+                if len(captured_api_responses) >= _MAX_PUBLIC_API_RESPONSES:
+                    return
+                try:
+                    req = resp.request
+                    if req.method.upper() != "GET" or not (200 <= resp.status < 300):
+                        return
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "json" not in ctype:
+                        return
+                    if req.resource_type not in {"xhr", "fetch", "other"}:
+                        return
+                    req_headers = {k.lower(): v for k, v in (req.headers or {}).items()}
+                    if "authorization" in req_headers or "x-api-key" in req_headers:
+                        return
+                    resp_url = resp.url
+                    parsed = urlparse(resp_url)
+                    if not _is_related_public_host(parsed.hostname or ""):
+                        return
+                    path_lower = f"{parsed.path}?{parsed.query}".lower()
+                    if any(hint in path_lower for hint in _IGNORED_API_PATH_HINTS):
+                        return
+                    validate_http_url(resp_url, allow_private=allow_private)
+                    raw_body = await resp.body()
+                    if not raw_body or len(raw_body) > _MAX_PUBLIC_API_BYTES:
+                        return
+                    parsed_json = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(parsed_json, (dict, list)):
+                        return
+                    if resp_url not in seen_api_urls:
+                        seen_api_urls.add(resp_url)
+                        captured_api_responses.append(
+                            {"url": resp_url, "status": int(resp.status), "data": parsed_json}
+                        )
+                except Exception:
+                    return
+
+            def _on_response(resp: Any) -> None:
+                if len(api_tasks) < _MAX_PUBLIC_API_RESPONSES * 3:
+                    api_tasks.append(asyncio.create_task(_collect_public_json(resp)))
+
+            page.on("response", _on_response)
+
+            nav_response = await navigate_to_url(
                 page,
                 target.url,
                 timeout_ms=target.timeout_ms,
@@ -266,7 +466,11 @@ async def _capture_and_evaluate_with_playwright(
                 dom_wait_ms=settings.default_dom_wait_ms,
                 init_wait_ms=settings.default_page_init_wait_ms,
             )
+            if nav_response is not None and nav_response.status >= 400:
+                raise RuntimeError(f"HTTP error: HTTP {nav_response.status} while loading {target.url}")
             await assert_safe_page_state(page)
+            with suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state("load", timeout=min(4000, target.timeout_ms))
             await dismiss_popups(page)
 
             if target.disable_animations:
@@ -284,16 +488,27 @@ async def _capture_and_evaluate_with_playwright(
             with suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("networkidle", timeout=4000)
 
-            initial_state = await _read_page_state(page, target.url)
+            if api_tasks:
+                await asyncio.gather(*api_tasks, return_exceptions=True)
+
+            need_full_immediately = bool(
+                not has_baseline or baseline_fp is None or not baseline_viewport_phash or force_visual_check
+            )
+            initial_state = await _read_page_state(
+                page,
+                target.url,
+                capture_full_page=need_full_immediately,
+            )
+            initial_state.api_responses = list(captured_api_responses)
             initial_snapshot = extract_dom_snapshot(
                 initial_state.html,
                 url=initial_state.final_url,
                 page_title=initial_state.page_title,
                 live_elements=initial_state.live_elements,
             )
-            initial_fp = compute_fingerprints(initial_snapshot, initial_state.screenshot_bytes)
 
             if not has_baseline or baseline_fp is None:
+                initial_fp = compute_fingerprints(initial_snapshot, initial_state.screenshot_bytes)
                 return {
                     "state": initial_state,
                     "snapshot": initial_snapshot,
@@ -302,11 +517,97 @@ async def _capture_and_evaluate_with_playwright(
                     "confirm_snapshot": None,
                 }
 
+            if not need_full_immediately and baseline_viewport_phash:
+                dom_content_hash, dom_structure_hash = compute_dom_fingerprints(initial_snapshot)
+                vp_bytes = initial_state.viewport_screenshot_bytes or initial_state.screenshot_bytes
+                vp_phash = compute_phash(vp_bytes)
+                res_fp = extract_resource_and_style_fingerprints(
+                    initial_state.html,
+                    base_url=initial_state.final_url,
+                    live_styles=initial_state.live_styles,
+                )
+                _, curr_api_hash = extract_api_snapshot(initial_state.api_responses)
+                dom_changed = (
+                    dom_content_hash != baseline_fp.dom_content_hash
+                    or dom_structure_hash != baseline_fp.dom_structure_hash
+                )
+                vp_visual_changed = phash_distance(baseline_viewport_phash, vp_phash) > settings.phash_threshold
+                resources_changed = bool(
+                    baseline_resources_hash and res_fp["resources_hash"] != baseline_resources_hash
+                )
+                layout_changed = False
+                if baseline_layout and initial_state.live_elements:
+                    curr_layout = extract_layout_metadata([], {}, initial_state.live_elements)
+                    if curr_layout:
+                        layout_changed = bool(
+                            detect_layout_changes(
+                                {"layout": baseline_layout},
+                                {"layout": curr_layout},
+                                position_threshold_px=settings.layout_position_threshold_px,
+                                size_threshold_px=settings.layout_size_threshold_px,
+                                major_shift_ratio=settings.layout_major_shift_ratio,
+                            ).get("has_layout_changes")
+                        )
+                api_changed = curr_api_hash != (baseline_api_hash or "")
+                if not dom_changed and not vp_visual_changed and not resources_changed and not layout_changed:
+                    # Page visually/structurally unchanged (and API-only changes skip screenshots).
+                    initial_fp = FingerprintSet(
+                        dom_content_hash=dom_content_hash,
+                        dom_structure_hash=dom_structure_hash,
+                        screenshot_phash=baseline_fp.screenshot_phash,
+                    )
+                    if not api_changed:
+                        return {
+                            "state": initial_state,
+                            "snapshot": initial_snapshot,
+                            "fingerprints": initial_fp,
+                            "confirm_state": None,
+                            "confirm_snapshot": None,
+                        }
+                    return {
+                        "state": initial_state,
+                        "snapshot": initial_snapshot,
+                        "fingerprints": initial_fp,
+                        "confirm_state": None,
+                        "confirm_snapshot": None,
+                    }
+                # Change detected: capture full-page screenshot once on the already-open page.
+                full_png = await page.screenshot(full_page=True, type="png")
+                with Image.open(BytesIO(full_png)) as im:
+                    initial_state.screenshot_bytes = full_png
+                    initial_state.screenshot_width = im.width
+                    initial_state.screenshot_height = im.height
+
+            initial_fp = compute_fingerprints(initial_snapshot, initial_state.screenshot_bytes)
+
             tier1 = classify_tier1(
                 baseline_fp,
                 initial_fp,
                 phash_threshold=settings.phash_threshold,
             )
+            if tier1 == "no_change":
+                res_fp = extract_resource_and_style_fingerprints(
+                    initial_state.html,
+                    base_url=initial_state.final_url,
+                    live_styles=initial_state.live_styles,
+                )
+                resources_changed = bool(
+                    baseline_resources_hash and res_fp["resources_hash"] != baseline_resources_hash
+                )
+                if resources_changed:
+                    tier1 = "visual_only"
+                elif force_visual_check and baseline_png is not None:
+                    ssim_chk, _, regions_chk, _ = analyze_visual_diff(
+                        baseline_png,
+                        initial_state.screenshot_bytes,
+                        settings=settings,
+                        visual_elements=initial_snapshot.get("visual_elements"),
+                        dom_only_visual_hint=True,
+                        ocr_fn=lambda _: (None, "skipped"),
+                    )
+                    if ssim_chk < settings.ssim_threshold and regions_chk:
+                        tier1 = "visual_only"
+
             if tier1 == "no_change" or not target.confirm_noise:
                 return {
                     "state": initial_state,
@@ -319,7 +620,10 @@ async def _capture_and_evaluate_with_playwright(
             # Re-use the same Playwright session for noise confirmation after a brief wait.
             if target.noise_confirm_delay_ms > 0:
                 await page.wait_for_timeout(target.noise_confirm_delay_ms)
+            if api_tasks:
+                await asyncio.gather(*api_tasks, return_exceptions=True)
             confirm_state = await _read_page_state(page, target.url)
+            confirm_state.api_responses = list(captured_api_responses)
             confirm_snapshot = extract_dom_snapshot(
                 confirm_state.html,
                 url=confirm_state.final_url,
@@ -344,6 +648,11 @@ def _run_playwright_in_proactor(
     baseline_fp: Any | None,
     baseline_dom: dict[str, Any] | None,
     baseline_png: bytes | None,
+    baseline_resources_hash: str | None = None,
+    baseline_viewport_phash: str | None = None,
+    baseline_api_hash: str | None = None,
+    baseline_layout: list[dict[str, Any]] | None = None,
+    force_visual_check: bool = False,
 ) -> dict[str, Any]:
     """Run Playwright inside a Windows ProactorEventLoop when caller runs on SelectorEventLoop."""
     return asyncio.run(
@@ -354,6 +663,11 @@ def _run_playwright_in_proactor(
             baseline_fp=baseline_fp,
             baseline_dom=baseline_dom,
             baseline_png=baseline_png,
+            baseline_resources_hash=baseline_resources_hash,
+            baseline_viewport_phash=baseline_viewport_phash,
+            baseline_api_hash=baseline_api_hash,
+            baseline_layout=baseline_layout,
+            force_visual_check=force_visual_check,
         ),
         loop_factory=asyncio.ProactorEventLoop,
     )
@@ -466,6 +780,44 @@ async def _ensure_accessible_document(page: Page, *, dom_wait_ms: int) -> None:
         raise RuntimeError(f"Document body is not accessible at {page.url}.")
 
 
+_HIGH_PRIORITY_PATH_RE = re.compile(
+    r"(?:^|/)(?:home|index(?:\.html?)?|pricing|plans?|tariffs?|recharge|packages?|subscriptions?|products?|items?|shop|store|buy|offers?|deals?|features?|solutions?|platform|landing|demo|signup|get-started|checkout)(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+_LOW_PRIORITY_PATH_RE = re.compile(
+    r"(?:^|/)(?:privacy(?:-policy)?|terms(?:-of-(?:service|use))?|polic(?:y|ies)|legal|cookies?|disclaimer|gdpr|compliance|sitemap|archives?|changelog|release-notes|press|careers?|jobs?|faqs?|authors?|tags?|20\d{2}/(?:0[1-9]|1[0-2]))(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+_PRIORITY_RANK: dict[PagePriority, int] = {
+    "high": 0,
+    "medium": 1,
+    "low": 2,
+}
+
+
+def classify_page_priority(
+    url: str,
+    title: str = "",
+    crawl_depth: int = 0,
+) -> tuple[PagePriority, int]:
+    """Classify a discovered URL into high/medium/low monitoring setup priority."""
+    parsed = urlparse(url)
+    path = (parsed.path or "/").rstrip("/") or "/"
+    if crawl_depth <= 0 or path == "/":
+        return "high", _PRIORITY_RANK["high"]
+
+    combined = f"{path} {parsed.query} {title}".strip().lower()
+    if _HIGH_PRIORITY_PATH_RE.search(path) or any(
+        token in combined for token in ("pricing", "plans", "product", "landing", "buy now")
+    ):
+        return "high", _PRIORITY_RANK["high"]
+    if _LOW_PRIORITY_PATH_RE.search(path) or any(
+        token in combined for token in ("privacy policy", "terms of", "cookie policy", "archive")
+    ):
+        return "low", _PRIORITY_RANK["low"]
+    return "medium", _PRIORITY_RANK["medium"]
+
+
 async def _discover_site_with_playwright(
     base_url: str,
     *,
@@ -473,8 +825,10 @@ async def _discover_site_with_playwright(
     settings: MonitorSettings,
     allow_private_urls: bool,
     retry_urls: list[tuple[str, int]] | None = None,
+    on_page_discovered: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
-    """Breadth-first Playwright crawl discovering accessible internal pages on the site domain."""
+    """Priority-ordered Playwright crawl discovering accessible internal pages on the site domain."""
     start_norm = normalize_http_url(base_url) or base_url
     base_host = (urlparse(start_norm).hostname or "").lower()
     timeout_ms = settings.default_timeout_ms
@@ -487,14 +841,26 @@ async def _discover_site_with_playwright(
     )
 
     async def _run() -> list[dict[str, Any]]:
-        queue: deque[tuple[str, int]] = deque([(start_norm, 0)])
-        queued: set[str] = {start_norm}
+        heap: list[tuple[int, int, int, str]] = []
+        seq = 0
+        queued: set[str] = set()
+
+        def _push_candidate(candidate_url: str, candidate_depth: int) -> None:
+            nonlocal seq
+            norm = normalize_http_url(candidate_url) or candidate_url
+            if norm in queued:
+                return
+            _, rank = classify_page_priority(norm, crawl_depth=candidate_depth)
+            queued.add(norm)
+            seq += 1
+            heapq.heappush(heap, (rank, max(0, candidate_depth), seq, norm))
+
+        _push_candidate(start_norm, 0)
         for retry_url, retry_depth in retry_urls or ():
             retry_norm = normalize_http_url(retry_url) or retry_url
             retry_host = (urlparse(retry_norm).hostname or "").lower()
-            if retry_norm not in queued and is_same_site(retry_host, base_host):
-                queued.add(retry_norm)
-                queue.append((retry_norm, max(0, retry_depth)))
+            if is_same_site(retry_host, base_host):
+                _push_candidate(retry_norm, max(0, retry_depth))
 
         visited: set[str] = set()
         results: list[dict[str, Any]] = []
@@ -512,8 +878,10 @@ async def _discover_site_with_playwright(
             assert session.page is not None
             page = session.page
 
-            while queue and accessible_count < max_pages and attempts < max_attempts:
-                target_url, depth = queue.popleft()
+            while heap and accessible_count < max_pages and attempts < max_attempts:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                _, depth, _, target_url = heapq.heappop(heap)
                 if target_url in visited:
                     continue
                 visited.add(target_url)
@@ -521,6 +889,8 @@ async def _discover_site_with_playwright(
 
                 final_failure: dict[str, Any] | None = None
                 for nav_attempt in range(1, max_nav_attempts + 1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                     session.last_blocked_error = None
                     if page.is_closed():
                         page = await session.reset_page()
@@ -548,10 +918,12 @@ async def _discover_site_with_playwright(
 
                         if http_status is not None and http_status >= 400:
                             is_transient_http = http_status >= 500 or http_status == 429
+                            priority, _ = classify_page_priority(landed_norm, crawl_depth=depth)
                             final_failure = {
                                 "url": landed_norm,
                                 "title": "",
                                 "crawl_depth": depth,
+                                "priority": priority,
                                 "discovery_status": "failed",
                                 "http_status": http_status,
                                 "error_details": f"HTTP error: HTTP {http_status}",
@@ -574,34 +946,39 @@ async def _discover_site_with_playwright(
                             await page.wait_for_timeout(min(settings.default_wait_after_load_ms, 500))
 
                         title = (await page.title()).strip()
-                        results.append(
-                            {
-                                "url": landed_norm,
-                                "title": title,
-                                "crawl_depth": depth,
-                                "discovery_status": "discovered",
-                                "http_status": http_status,
-                                "error_details": None,
-                            }
-                        )
+                        priority, _ = classify_page_priority(landed_norm, title=title, crawl_depth=depth)
+                        discovered_item = {
+                            "url": landed_norm,
+                            "title": title,
+                            "crawl_depth": depth,
+                            "priority": priority,
+                            "discovery_status": "discovered",
+                            "http_status": http_status,
+                            "error_details": None,
+                        }
+                        results.append(discovered_item)
+                        if on_page_discovered is not None:
+                            with suppress(Exception):
+                                on_page_discovered(discovered_item)
                         accessible_count += 1
                         final_failure = None
 
                         if accessible_count < max_pages:
                             for link in await _extract_normalized_internal_links(page, base_host):
                                 if link not in visited and link not in queued:
-                                    queued.add(link)
-                                    queue.append((link, depth + 1))
+                                    _push_candidate(link, depth + 1)
                         break
                     except Exception as exc:
                         error_details, should_retry = _classify_navigation_error(
                             exc,
                             blocked_reason=session.last_blocked_error,
                         )
+                        priority, _ = classify_page_priority(target_url, crawl_depth=depth)
                         final_failure = {
                             "url": target_url,
                             "title": "",
                             "crawl_depth": depth,
+                            "priority": priority,
                             "discovery_status": "failed",
                             "http_status": None,
                             "error_details": error_details,
@@ -621,6 +998,9 @@ async def _discover_site_with_playwright(
 
                 if final_failure is not None:
                     results.append(final_failure)
+                    if on_page_discovered is not None:
+                        with suppress(Exception):
+                            on_page_discovered(final_failure)
 
         return results
 
@@ -633,6 +1013,8 @@ def _run_discovery_in_proactor(
     settings: MonitorSettings,
     allow_private_urls: bool,
     retry_urls: list[tuple[str, int]] | None = None,
+    on_page_discovered: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Run Playwright site discovery inside a Windows ProactorEventLoop."""
     return asyncio.run(
@@ -642,6 +1024,8 @@ def _run_discovery_in_proactor(
             settings=settings,
             allow_private_urls=allow_private_urls,
             retry_urls=retry_urls,
+            on_page_discovered=on_page_discovered,
+            cancel_event=cancel_event,
         ),
         loop_factory=asyncio.ProactorEventLoop,
     )
@@ -662,6 +1046,40 @@ class ChangeMonitorService:
         self.capture_fn = capture_fn
         self._target_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.active_targets: set[str] = set()
+        self._mutation_epoch: int = 0
+        self._global_invalidated_before_epoch: int = 0
+        self._target_invalidated_before_epoch: dict[str, int] = {}
+        self._discovery_cancel_events: dict[str, threading.Event] = {}
+
+    def invalidate_inflight(
+        self,
+        *,
+        site_id: str | None = None,
+        target_ids: list[str] | None = None,
+    ) -> int:
+        """Signal active discovery/check tasks for deleted or cleared targets to abort writes."""
+        self._mutation_epoch += 1
+        epoch = self._mutation_epoch
+        if site_id is not None:
+            ev = self._discovery_cancel_events.get(site_id)
+            if ev is not None:
+                ev.set()
+        else:
+            self._global_invalidated_before_epoch = epoch
+            for ev in list(self._discovery_cancel_events.values()):
+                ev.set()
+        for tid in target_ids or []:
+            self._target_invalidated_before_epoch[tid] = epoch
+        return epoch
+
+    def _is_invalidated(self, target_id: str, run_epoch: int | None) -> bool:
+        if run_epoch is None:
+            return False
+        if run_epoch < self._global_invalidated_before_epoch:
+            return True
+        if run_epoch < self._target_invalidated_before_epoch.get(target_id, 0):
+            return True
+        return False
 
     def _get_target_lock(self, target_id: str) -> asyncio.Lock:
         loop_id = id(asyncio.get_running_loop())
@@ -684,6 +1102,11 @@ class ChangeMonitorService:
         baseline_fp: Any | None,
         baseline_dom: dict[str, Any] | None,
         baseline_png: bytes | None,
+        baseline_resources_hash: str | None = None,
+        baseline_viewport_phash: str | None = None,
+        baseline_api_hash: str | None = None,
+        baseline_layout: list[dict[str, Any]] | None = None,
+        force_visual_check: bool = False,
     ) -> dict[str, Any]:
         if self.capture_fn is not None:
             initial_state, confirm_cb = await self.capture_fn(target, self.settings)
@@ -702,10 +1125,20 @@ class ChangeMonitorService:
                     initial_fp,
                     phash_threshold=self.settings.phash_threshold,
                 )
+                if tier1 == "no_change" and baseline_resources_hash:
+                    res_fp = extract_resource_and_style_fingerprints(
+                        initial_state.html,
+                        base_url=initial_state.final_url,
+                        live_styles=initial_state.live_styles,
+                    )
+                    if res_fp["resources_hash"] != baseline_resources_hash:
+                        tier1 = "visual_only"
                 if tier1 != "no_change":
                     if target.noise_confirm_delay_ms > 0:
                         await asyncio.sleep(target.noise_confirm_delay_ms / 1000.0)
                     confirm_state = await confirm_cb()
+                    if not confirm_state.api_responses and initial_state.api_responses:
+                        confirm_state.api_responses = list(initial_state.api_responses)
                     confirm_snapshot = extract_dom_snapshot(
                         confirm_state.html,
                         url=confirm_state.final_url,
@@ -730,6 +1163,11 @@ class ChangeMonitorService:
                 baseline_fp,
                 baseline_dom,
                 baseline_png,
+                baseline_resources_hash,
+                baseline_viewport_phash,
+                baseline_api_hash,
+                baseline_layout,
+                force_visual_check,
             )
         return await _capture_and_evaluate_with_playwright(
             target,
@@ -738,32 +1176,118 @@ class ChangeMonitorService:
             baseline_fp=baseline_fp,
             baseline_dom=baseline_dom,
             baseline_png=baseline_png,
+            baseline_resources_hash=baseline_resources_hash,
+            baseline_viewport_phash=baseline_viewport_phash,
+            baseline_api_hash=baseline_api_hash,
+            baseline_layout=baseline_layout,
+            force_visual_check=force_visual_check,
         )
 
-    async def run_check(self, target_id: str) -> MonitorCheckRecord:
+    async def run_check(
+        self,
+        target_id: str,
+        *,
+        force_visual_check: bool = False,
+    ) -> MonitorCheckRecord:
         """Run a full monitoring check against a target without overlapping checks for the same target."""
+        run_epoch = self._mutation_epoch
         target = self.storage.get_target(target_id)
         if target is None:
             raise KeyError(f"Monitor target '{target_id}' not found.")
 
+        check_id = str(uuid.uuid4())
+        started_at = utc_now_iso()
+        baseline_snap = self.storage.get_active_baseline_page_snapshot(target_id)
+        baseline_ver = self.storage.get_active_baseline_version(target_id)
+        if not self._is_invalidated(target_id, run_epoch):
+            self.storage.record_check(
+                MonitorCheckRecord(
+                    check_id=check_id,
+                    target_id=target_id,
+                    checked_at=started_at,
+                    started_at=started_at,
+                    duration_seconds=0.0,
+                    status="pending",
+                    execution_status="PENDING",
+                    capture_status="pending",
+                    comparison_status="pending",
+                    screenshot_generation_status="pending",
+                    baseline_version_number=baseline_ver.version_number if baseline_ver else None,
+                    baseline_snapshot_id=baseline_snap.snapshot_id if baseline_snap else None,
+                    url=target.url,
+                )
+            )
+
         async with self._get_target_lock(target_id):
+            if self._is_invalidated(target_id, run_epoch):
+                completed_at = utc_now_iso()
+                return MonitorCheckRecord(
+                    check_id=check_id,
+                    target_id=target_id,
+                    checked_at=completed_at,
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    duration_seconds=0.0,
+                    status="failed",
+                    execution_status="FAILED",
+                    capture_status="cancelled",
+                    comparison_status="skipped",
+                    screenshot_generation_status="skipped_failed",
+                    url=target.url,
+                    error_details="Target was deleted or cleared before check started.",
+                )
             target = self.storage.get_target(target_id)
             if target is None:
                 raise KeyError(f"Monitor target '{target_id}' not found.")
             self.active_targets.add(target_id)
             try:
-                return await self._run_check_locked(target)
+                return await self._run_check_locked(
+                    target,
+                    check_id=check_id,
+                    started_at=started_at,
+                    run_epoch=run_epoch,
+                    force_visual_check=force_visual_check,
+                )
             finally:
                 self.active_targets.discard(target_id)
 
-    async def _run_check_locked(self, target: MonitorTarget) -> MonitorCheckRecord:
+    async def _run_check_locked(
+        self,
+        target: MonitorTarget,
+        *,
+        check_id: str | None = None,
+        started_at: str | None = None,
+        run_epoch: int | None = None,
+        force_visual_check: bool = False,
+    ) -> MonitorCheckRecord:
         target_id = target.target_id
         started = time.perf_counter()
-        check_id = str(uuid.uuid4())
-        checked_at = utc_now_iso()
-        latest_version = self.storage.get_latest_version(target_id)
-        prev_phase3_snap = self.storage.get_latest_page_snapshot(target_id)
+        check_id = check_id or str(uuid.uuid4())
+        checked_at = started_at or utc_now_iso()
+        latest_version = self.storage.get_active_baseline_version(target_id)
+        prev_phase3_snap = self.storage.get_active_baseline_page_snapshot(target_id)
         baseline_num = latest_version.version_number if latest_version else None
+        baseline_snap_id = prev_phase3_snap.snapshot_id if prev_phase3_snap else None
+        stage = "capturing"
+
+        if not self._is_invalidated(target_id, run_epoch):
+            self.storage.record_check(
+                MonitorCheckRecord(
+                    check_id=check_id,
+                    target_id=target_id,
+                    checked_at=checked_at,
+                    started_at=checked_at,
+                    duration_seconds=round(time.perf_counter() - started, 3),
+                    status="capturing",
+                    execution_status="CAPTURING",
+                    capture_status="capturing",
+                    comparison_status="pending",
+                    screenshot_generation_status="pending",
+                    baseline_version_number=baseline_num,
+                    baseline_snapshot_id=baseline_snap_id,
+                    url=target.url,
+                )
+            )
 
         try:
             baseline_dom = (
@@ -773,20 +1297,81 @@ class ChangeMonitorService:
             if latest_version is not None:
                 with suppress(OSError):
                     baseline_png = self.storage.load_screenshot_bytes(latest_version)
+            prior_check_count = self.storage.count_checks(target_id)
+            periodic_visual_due = bool(
+                force_visual_check
+                or (
+                    self.settings.enable_periodic_visual_check
+                    and prior_check_count > 0
+                    and ((prior_check_count + 1) % self.settings.visual_verify_every_n_checks == 0)
+                )
+            )
+            baseline_vp_phash = (
+                str(latest_version.change_summary.get("viewport_phash"))
+                if latest_version and latest_version.change_summary.get("viewport_phash")
+                else None
+            )
             captured = await self._acquire_capture(
                 target,
                 has_baseline=latest_version is not None,
                 baseline_fp=latest_version.fingerprints if latest_version else None,
                 baseline_dom=baseline_dom,
                 baseline_png=baseline_png,
+                baseline_resources_hash=prev_phase3_snap.resources_hash if prev_phase3_snap else None,
+                baseline_viewport_phash=baseline_vp_phash,
+                baseline_api_hash=prev_phase3_snap.api_hash if prev_phase3_snap else None,
+                baseline_layout=prev_phase3_snap.layout if prev_phase3_snap else None,
+                force_visual_check=periodic_visual_due,
             )
+            if self._is_invalidated(target_id, run_epoch) or self.storage.get_target(target_id) is None:
+                completed_at = utc_now_iso()
+                return MonitorCheckRecord(
+                    check_id=check_id,
+                    target_id=target_id,
+                    checked_at=completed_at,
+                    started_at=checked_at,
+                    completed_at=completed_at,
+                    duration_seconds=round(time.perf_counter() - started, 3),
+                    status="failed",
+                    execution_status="FAILED",
+                    capture_status="cancelled",
+                    comparison_status="skipped",
+                    screenshot_generation_status="skipped_failed",
+                    url=target.url,
+                    error_details="Target was deleted or cleared during capture.",
+                )
             state: CapturedPageState = captured["state"]
             snapshot: dict[str, Any] = captured["snapshot"]
             fingerprints = captured["fingerprints"]
             confirm_state: CapturedPageState | None = captured["confirm_state"]
             confirm_snapshot: dict[str, Any] | None = captured["confirm_snapshot"]
 
+            stage = "comparing"
+            self.storage.record_check(
+                MonitorCheckRecord(
+                    check_id=check_id,
+                    target_id=target_id,
+                    checked_at=checked_at,
+                    started_at=checked_at,
+                    duration_seconds=round(time.perf_counter() - started, 3),
+                    status="comparing",
+                    execution_status="COMPARING",
+                    capture_status="completed",
+                    comparison_status="comparing",
+                    screenshot_generation_status="pending",
+                    baseline_version_number=baseline_num,
+                    baseline_snapshot_id=baseline_snap_id,
+                    url=target.url,
+                    final_url=state.final_url,
+                    page_title=state.page_title,
+                    fingerprints=fingerprints,
+                )
+            )
+
             if latest_version is None:
+                v1_summary: dict[str, Any] = {"baseline": True}
+                if state.viewport_screenshot_bytes:
+                    v1_summary["viewport_phash"] = compute_phash(state.viewport_screenshot_bytes)
                 saved_v1, _ = self.storage.save_version(
                     target_id=target_id,
                     url=target.url,
@@ -800,7 +1385,7 @@ class ChangeMonitorService:
                     screenshot_height=state.screenshot_height,
                     change_classifications=[],
                     changed_regions=[],
-                    change_summary={"baseline": True},
+                    change_summary=v1_summary,
                 )
                 self._persist_phase3_and_detect_changes(
                     target,
@@ -808,72 +1393,117 @@ class ChangeMonitorService:
                     prev_phase3_snap,
                     current_screenshot_path=saved_v1.screenshot_path,
                 )
+                _, page_id = self.storage.get_site_page_for_target(target_id)
+                latest_snap = self.storage.get_latest_page_snapshot(page_id)
+                completed_at = utc_now_iso()
                 record = MonitorCheckRecord(
                     check_id=check_id,
                     target_id=target_id,
-                    checked_at=checked_at,
+                    checked_at=completed_at,
+                    started_at=checked_at,
+                    completed_at=completed_at,
                     duration_seconds=round(time.perf_counter() - started, 3),
                     status="baseline_saved",
+                    execution_status="UNCHANGED",
+                    capture_status="completed",
+                    comparison_status="skipped",
+                    screenshot_generation_status="baseline_saved",
                     baseline_version_number=None,
                     new_version_number=saved_v1.version_number,
+                    baseline_snapshot_id=None,
+                    new_snapshot_id=latest_snap.snapshot_id if latest_snap else None,
                     url=target.url,
                     final_url=state.final_url,
                     page_title=state.page_title,
                     fingerprints=fingerprints,
                     tier1_decision="baseline",
                 )
-                return self._finalize_check(target, record)
+                return self._finalize_check(target, record, run_epoch=run_epoch)
 
             tier1 = classify_tier1(
                 latest_version.fingerprints,
                 fingerprints,
                 phash_threshold=self.settings.phash_threshold,
             )
+            res_fp = extract_resource_and_style_fingerprints(
+                state.html,
+                base_url=state.final_url,
+                live_styles=state.live_styles,
+            )
+            resources_changed = bool(
+                prev_phase3_snap is not None
+                and prev_phase3_snap.resources_hash
+                and res_fp["resources_hash"] != prev_phase3_snap.resources_hash
+            )
+            _, curr_api_hash = extract_api_snapshot(state.api_responses)
+            api_changed = bool(
+                prev_phase3_snap is not None
+                and curr_api_hash != (prev_phase3_snap.api_hash or "")
+            )
+            layout_only_changed = False
+            if prev_phase3_snap is not None and state.live_elements:
+                layout_only_diff = detect_layout_changes(
+                    prev_phase3_snap,
+                    {
+                        "layout": extract_layout_metadata(
+                            prev_phase3_snap.components,
+                            prev_phase3_snap.entities,
+                            state.live_elements,
+                        )
+                    },
+                    position_threshold_px=self.settings.layout_position_threshold_px,
+                    size_threshold_px=self.settings.layout_size_threshold_px,
+                    major_shift_ratio=self.settings.layout_major_shift_ratio,
+                )
+                layout_only_changed = bool(layout_only_diff["has_layout_changes"])
 
-            if tier1 == "no_change":
-                if prev_phase3_snap is None:
-                    self._persist_phase3_and_detect_changes(
-                        target,
-                        state,
-                        None,
-                        current_screenshot_path=latest_version.screenshot_path,
+            periodic_visual_hit: tuple[float, float, list[ChangedRegion], list[dict[str, Any]]] | None = None
+            if tier1 == "no_change" and not resources_changed and not layout_only_changed and not api_changed:
+                if periodic_visual_due and baseline_png is not None:
+                    ssim_chk, ratio_chk, regions_chk, ocr_chk = analyze_visual_diff(
+                        baseline_png,
+                        state.screenshot_bytes,
+                        settings=self.settings,
+                        visual_elements=snapshot.get("visual_elements"),
+                        dom_only_visual_hint=True,
+                        ocr_fn=lambda _: (None, "skipped"),
                     )
-                elif state.live_elements:
-                    layout_only_diff = detect_layout_changes(
-                        prev_phase3_snap,
-                        {
-                            "layout": extract_layout_metadata(
-                                prev_phase3_snap.components,
-                                prev_phase3_snap.entities,
-                                state.live_elements,
-                            )
-                        },
-                        position_threshold_px=self.settings.layout_position_threshold_px,
-                        size_threshold_px=self.settings.layout_size_threshold_px,
-                        major_shift_ratio=self.settings.layout_major_shift_ratio,
-                    )
-                    if layout_only_diff["has_layout_changes"]:
+                    if ssim_chk < self.settings.ssim_threshold and regions_chk:
+                        periodic_visual_hit = (ssim_chk, ratio_chk, regions_chk, ocr_chk)
+                        tier1 = "visual_only"
+                if tier1 == "no_change":
+                    if prev_phase3_snap is None:
                         self._persist_phase3_and_detect_changes(
                             target,
                             state,
-                            prev_phase3_snap,
-                            prior_version_number=baseline_num,
+                            None,
+                            current_screenshot_path=latest_version.screenshot_path,
                         )
-                record = MonitorCheckRecord(
-                    check_id=check_id,
-                    target_id=target_id,
-                    checked_at=checked_at,
-                    duration_seconds=round(time.perf_counter() - started, 3),
-                    status="unchanged",
-                    baseline_version_number=baseline_num,
-                    new_version_number=None,
-                    url=target.url,
-                    final_url=state.final_url,
-                    page_title=state.page_title,
-                    fingerprints=fingerprints,
-                    tier1_decision="no_change",
-                )
-                return self._finalize_check(target, record)
+                    completed_at = utc_now_iso()
+                    record = MonitorCheckRecord(
+                        check_id=check_id,
+                        target_id=target_id,
+                        checked_at=completed_at,
+                        started_at=checked_at,
+                        completed_at=completed_at,
+                        duration_seconds=round(time.perf_counter() - started, 3),
+                        status="unchanged",
+                        execution_status="UNCHANGED",
+                        capture_status="completed",
+                        comparison_status="completed",
+                        screenshot_generation_status="skipped_unchanged",
+                        baseline_version_number=baseline_num,
+                        new_version_number=None,
+                        baseline_snapshot_id=baseline_snap_id,
+                        url=target.url,
+                        final_url=state.final_url,
+                        page_title=state.page_title,
+                        fingerprints=fingerprints,
+                        tier1_decision="no_change",
+                    )
+                    return self._finalize_check(target, record, run_epoch=run_epoch)
+            elif tier1 == "no_change":
+                tier1 = "dom_only" if api_changed else "visual_only"
 
             assert baseline_dom is not None
             semantic_changes: list[SemanticChange] = []
@@ -885,7 +1515,9 @@ class ChangeMonitorService:
             if tier1 in {"dom_only", "both"}:
                 semantic_changes = analyze_semantic_dom_diff(baseline_dom, snapshot)
 
-            if tier1 in {"visual_only", "both"} and baseline_png is not None:
+            if periodic_visual_hit is not None:
+                ssim_score, visual_diff_ratio, changed_regions, ocr_findings = periodic_visual_hit
+            elif tier1 in {"visual_only", "both"} and baseline_png is not None:
                 ssim_score, visual_diff_ratio, changed_regions, ocr_findings = analyze_visual_diff(
                     baseline_png,
                     state.screenshot_bytes,
@@ -911,20 +1543,40 @@ class ChangeMonitorService:
                     baseline_snapshot=baseline_dom,
                     settings=self.settings,
                 )
-                # Use confirmed capture artifacts when persisting confirmed changes.
+                # Use confirmed capture artifacts when persisting confirmed changes, preserving API responses.
+                if not confirm_state.api_responses and state.api_responses:
+                    confirm_state.api_responses = list(state.api_responses)
                 state = confirm_state
                 snapshot = confirm_snapshot
                 fingerprints = compute_fingerprints(snapshot, state.screenshot_bytes)
+                res_fp = extract_resource_and_style_fingerprints(
+                    state.html,
+                    base_url=state.final_url,
+                    live_styles=state.live_styles,
+                )
+                resources_changed = bool(
+                    prev_phase3_snap is not None
+                    and prev_phase3_snap.resources_hash
+                    and res_fp["resources_hash"] != prev_phase3_snap.resources_hash
+                )
 
-            if not semantic_changes and not changed_regions:
+            if not semantic_changes and not changed_regions and not resources_changed and not layout_only_changed and not api_changed:
+                completed_at = utc_now_iso()
                 record = MonitorCheckRecord(
                     check_id=check_id,
                     target_id=target_id,
-                    checked_at=checked_at,
+                    checked_at=completed_at,
+                    started_at=checked_at,
+                    completed_at=completed_at,
                     duration_seconds=round(time.perf_counter() - started, 3),
                     status="unchanged",
+                    execution_status="UNCHANGED",
+                    capture_status="completed",
+                    comparison_status="completed",
+                    screenshot_generation_status="skipped_unchanged",
                     baseline_version_number=baseline_num,
                     new_version_number=None,
+                    baseline_snapshot_id=baseline_snap_id,
                     url=target.url,
                     final_url=state.final_url,
                     page_title=state.page_title,
@@ -935,13 +1587,30 @@ class ChangeMonitorService:
                     ocr_findings=ocr_findings,
                     noise_filtered_count=noise_filtered_count,
                 )
-                return self._finalize_check(target, record)
+                return self._finalize_check(target, record, run_epoch=run_epoch)
+
+            visual_diff_payload = (
+                {
+                    "has_pixel_changes": True,
+                    "ssim_score": ssim_score,
+                    "visual_diff_ratio": visual_diff_ratio,
+                    "region_count": len(changed_regions),
+                    "summary_text": f"Visual change across {len(changed_regions)} region(s).",
+                }
+                if changed_regions
+                else None
+            )
 
             classifications = summarize_classifications(
                 semantic_changes,
                 changed_regions,
                 ocr_findings,
             )
+            if not classifications and (resources_changed or layout_only_changed or api_changed):
+                if api_changed and not resources_changed and not layout_only_changed:
+                    classifications = ["api_data_changed"]
+                else:
+                    classifications = ["layout_changed" if layout_only_changed else "css_or_visual_changed"]
             saved_version, created = self.storage.save_version(
                 target_id=target_id,
                 url=target.url,
@@ -964,23 +1633,54 @@ class ChangeMonitorService:
                     "changed_region_count": len(changed_regions),
                     "ocr_findings": ocr_findings,
                     "noise_filtered_count": noise_filtered_count,
+                    **(
+                        {"viewport_phash": compute_phash(state.viewport_screenshot_bytes)}
+                        if state.viewport_screenshot_bytes
+                        else {}
+                    ),
                 },
+                force=bool(resources_changed or layout_only_changed or changed_regions or api_changed),
             )
-            self._persist_phase3_and_detect_changes(
+            emitted_event = self._persist_phase3_and_detect_changes(
                 target,
                 state,
                 prev_phase3_snap,
                 current_screenshot_path=saved_version.screenshot_path,
                 prior_version_number=baseline_num,
+                visual_diff=visual_diff_payload,
             )
+            emitted_evidence = (
+                self.storage.get_change_evidence_by_event(emitted_event.event_id)
+                if emitted_event is not None
+                else None
+            )
+            categories: list[str] = []
+            if emitted_event is not None:
+                categories.append(emitted_event.change_category)
+            for item in classifications:
+                if item not in categories:
+                    categories.append(item)
+            completed_at = utc_now_iso()
             record = MonitorCheckRecord(
                 check_id=check_id,
                 target_id=target_id,
-                checked_at=checked_at,
+                checked_at=completed_at,
+                started_at=checked_at,
+                completed_at=completed_at,
                 duration_seconds=round(time.perf_counter() - started, 3),
                 status="changed" if created else "unchanged",
+                execution_status="CHANGED" if created else "UNCHANGED",
+                capture_status="completed",
+                comparison_status="completed",
+                screenshot_generation_status=(
+                    emitted_evidence.screenshot_generation_status
+                    if emitted_evidence is not None
+                    else ("skipped_unchanged" if not created else "not_run")
+                ),
                 baseline_version_number=baseline_num,
                 new_version_number=saved_version.version_number if created else None,
+                baseline_snapshot_id=baseline_snap_id,
+                new_snapshot_id=emitted_event.current_snapshot_id if emitted_event is not None else None,
                 url=target.url,
                 final_url=state.final_url,
                 page_title=state.page_title,
@@ -988,69 +1688,94 @@ class ChangeMonitorService:
                 tier1_decision=tier1,
                 ssim_score=ssim_score,
                 visual_diff_ratio=visual_diff_ratio,
+                change_categories=categories,
                 change_classifications=classifications,
                 changed_regions=changed_regions,
                 semantic_changes=semantic_changes,
                 ocr_findings=ocr_findings,
                 noise_filtered_count=noise_filtered_count,
             )
-            return self._finalize_check(target, record)
+            return self._finalize_check(target, record, run_epoch=run_epoch)
 
         except JourneyBlockedError as exc:
             logger.warning("Change monitor blocked by anti-bot gate for %s: %s", target.url, exc)
+            completed_at = utc_now_iso()
             record = MonitorCheckRecord(
                 check_id=check_id,
                 target_id=target_id,
-                checked_at=checked_at,
+                checked_at=completed_at,
+                started_at=checked_at,
+                completed_at=completed_at,
                 duration_seconds=round(time.perf_counter() - started, 3),
                 status="blocked",
+                execution_status="FAILED",
+                capture_status="blocked",
+                comparison_status="failed" if stage == "comparing" else "skipped",
+                screenshot_generation_status="skipped_failed",
                 baseline_version_number=baseline_num,
+                baseline_snapshot_id=baseline_snap_id,
                 url=target.url,
                 error_details=str(exc),
             )
-            return self._finalize_check(target, record)
+            return self._finalize_check(target, record, run_epoch=run_epoch)
 
         except TimeoutError:
             logger.warning("Change monitor timed out for %s", target.url)
+            completed_at = utc_now_iso()
             record = MonitorCheckRecord(
                 check_id=check_id,
                 target_id=target_id,
-                checked_at=checked_at,
+                checked_at=completed_at,
+                started_at=checked_at,
+                completed_at=completed_at,
                 duration_seconds=round(time.perf_counter() - started, 3),
                 status="failed",
+                execution_status="FAILED",
+                capture_status="completed" if stage == "comparing" else "failed",
+                comparison_status="failed" if stage == "comparing" else "skipped",
+                screenshot_generation_status="skipped_failed",
                 baseline_version_number=baseline_num,
+                baseline_snapshot_id=baseline_snap_id,
                 url=target.url,
                 error_details="TimeoutError: Monitoring capture exceeded timeout; baseline preserved.",
             )
-            return self._finalize_check(target, record)
+            return self._finalize_check(target, record, run_epoch=run_epoch)
 
         except Exception:
             logger.exception("Change monitor failed for %s", target.url)
+            completed_at = utc_now_iso()
             record = MonitorCheckRecord(
                 check_id=check_id,
                 target_id=target_id,
-                checked_at=checked_at,
+                checked_at=completed_at,
+                started_at=checked_at,
+                completed_at=completed_at,
                 duration_seconds=round(time.perf_counter() - started, 3),
                 status="failed",
+                execution_status="FAILED",
+                capture_status="completed" if stage == "comparing" else "failed",
+                comparison_status="failed" if stage == "comparing" else "skipped",
+                screenshot_generation_status="skipped_failed",
                 baseline_version_number=baseline_num,
+                baseline_snapshot_id=baseline_snap_id,
                 url=target.url,
                 error_details=traceback.format_exc(),
             )
-            return self._finalize_check(target, record)
+            return self._finalize_check(target, record, run_epoch=run_epoch)
 
-    def _load_valid_before_png(
+    def _load_valid_before_png_with_path(
         self,
         previous_snapshot: PageSnapshotRecord,
         target_id: str,
         prior_version_number: int | None,
-    ) -> tuple[bytes | None, str | None]:
-        """Reuse a valid pre-change screenshot without ever relabeling post-change captures."""
+    ) -> tuple[bytes | None, str | None, str | None]:
+        """Reuse a valid pre-change screenshot and its stored relative path without forging post-change captures."""
         if previous_snapshot.screenshot_path:
             candidate = self.storage.resolve_artifact_path(previous_snapshot.screenshot_path)
             if candidate.is_file():
                 data = candidate.read_bytes()
                 if data:
-                    return data, None
+                    return data, None, previous_snapshot.screenshot_path
 
         if prior_version_number is not None:
             prior_version = self.storage.get_version(target_id, prior_version_number)
@@ -1059,9 +1784,22 @@ class ChangeMonitorService:
                 if candidate.is_file():
                     data = candidate.read_bytes()
                     if data:
-                        return data, None
+                        return data, None, prior_version.screenshot_path
 
-        return None, "Previous snapshot screenshot unavailable; before evidence omitted."
+        return None, "Previous snapshot screenshot unavailable; before evidence omitted.", None
+
+    def _load_valid_before_png(
+        self,
+        previous_snapshot: PageSnapshotRecord,
+        target_id: str,
+        prior_version_number: int | None,
+    ) -> tuple[bytes | None, str | None]:
+        data, note, _ = self._load_valid_before_png_with_path(
+            previous_snapshot,
+            target_id,
+            prior_version_number,
+        )
+        return data, note
 
     def _generate_evidence_for_event(
         self,
@@ -1074,7 +1812,7 @@ class ChangeMonitorService:
         visual_elements: list[dict[str, Any]] | None,
         prior_version_number: int | None,
     ) -> ChangeEvidenceRecord | None:
-        """Capture/store before, after, and diff PNG evidence for a confirmed change event."""
+        """Apply policy-driven screenshot evidence generation (API-only skip, minor diff-only, major full)."""
         existing = self.storage.get_change_evidence_by_event(event.event_id)
         if existing is not None:
             return existing
@@ -1085,6 +1823,34 @@ class ChangeMonitorService:
                 if state.has_overlay_or_fixed_state and state.viewport_screenshot_bytes
                 else "full_page"
             )
+            is_api_only_event = (
+                event.change_category.startswith("api_")
+                and previous_snapshot.page_hash == current_snapshot.page_hash
+                and previous_snapshot.resources_hash == current_snapshot.resources_hash
+                and previous_snapshot.visual_hash == current_snapshot.visual_hash
+            )
+            if is_api_only_event:
+                return self.storage.save_change_evidence(
+                    event=event,
+                    capture_mode=capture_mode,
+                    viewport_width=target.viewport_width,
+                    viewport_height=target.viewport_height,
+                    page_url=target.url,
+                    final_url=state.final_url,
+                    captured_at=state.captured_at,
+                    before_png=None,
+                    after_png=None,
+                    diff_png=None,
+                    difference_percentage=None,
+                    changed_regions=[],
+                    difference_summary={
+                        "summary_text": "Public JSON/API data change; screenshots skipped by evidence policy."
+                    },
+                    evidence_status="ready",
+                    evidence_policy="api_only_no_screenshots",
+                    screenshot_generation_status="skipped_api_only",
+                )
+
             after_png = (
                 state.viewport_screenshot_bytes
                 if capture_mode == "viewport" and state.viewport_screenshot_bytes
@@ -1093,7 +1859,7 @@ class ChangeMonitorService:
             if not after_png:
                 raise ValueError("After screenshot bytes are empty.")
 
-            before_png, before_note = self._load_valid_before_png(
+            before_png, before_note, before_ref_path = self._load_valid_before_png_with_path(
                 previous_snapshot,
                 target.target_id,
                 prior_version_number,
@@ -1120,6 +1886,27 @@ class ChangeMonitorService:
                 evidence_status = "partial_missing_before"
                 diff_summary = {"summary_text": before_note or "Before screenshot unavailable."}
 
+            is_minor_event = event.severity == "minor"
+            if is_minor_event:
+                # Minor events reuse previous-version screenshot reference and generate only diff.png.
+                evidence_policy = "minor_diff_only"
+                shot_gen_status = (
+                    "minor_diff_only" if before_png is not None else "partial_missing_before"
+                )
+                persisted_before_png = None
+                persisted_after_png = None
+                reuse_before_path = before_ref_path
+            else:
+                evidence_policy = "major_full_evidence" if event.severity in {"major", "critical"} else "full"
+                shot_gen_status = (
+                    "full_before_after_diff"
+                    if before_png is not None
+                    else "partial_missing_before"
+                )
+                persisted_before_png = before_png
+                persisted_after_png = after_png
+                reuse_before_path = None
+
             evidence = self.storage.save_change_evidence(
                 event=event,
                 capture_mode=capture_mode,
@@ -1128,13 +1915,16 @@ class ChangeMonitorService:
                 page_url=target.url,
                 final_url=state.final_url,
                 captured_at=state.captured_at,
-                before_png=before_png,
-                after_png=after_png,
+                before_png=persisted_before_png,
+                after_png=persisted_after_png,
                 diff_png=diff_png,
                 difference_percentage=diff_pct,
                 changed_regions=changed_regions,
                 difference_summary=diff_summary,
                 evidence_status=evidence_status,  # type: ignore[arg-type]
+                reuse_before_screenshot_path=reuse_before_path,
+                evidence_policy=evidence_policy,
+                screenshot_generation_status=shot_gen_status,
                 error_details=before_note,
             )
             if current_snapshot.screenshot_path is None and evidence.after_screenshot_path:
@@ -1177,6 +1967,7 @@ class ChangeMonitorService:
         *,
         current_screenshot_path: str | None = None,
         prior_version_number: int | None = None,
+        visual_diff: dict[str, Any] | None = None,
     ) -> ChangeEventRecord | None:
         """Process snapshot, compare against previous snapshot, emit event and evidence when confirmed."""
         site_id, page_id = self.storage.get_site_page_for_target(target.target_id)
@@ -1185,6 +1976,8 @@ class ChangeMonitorService:
             url=state.final_url,
             page_title=state.page_title,
             live_elements=state.live_elements,
+            live_styles=state.live_styles,
+            api_responses=state.api_responses,
             viewport_width=target.viewport_width,
             viewport_height=target.viewport_height,
         )
@@ -1200,6 +1993,7 @@ class ChangeMonitorService:
                 captured_at=state.captured_at,
                 processed=processed,
                 screenshot_path=current_screenshot_path,
+                raw_html=state.html,
             )
             return None
 
@@ -1209,12 +2003,15 @@ class ChangeMonitorService:
             position_threshold_px=self.settings.layout_position_threshold_px,
             size_threshold_px=self.settings.layout_size_threshold_px,
             major_shift_ratio=self.settings.layout_major_shift_ratio,
+            visual_diff=visual_diff,
             severity_rules=self.settings.severity_rules,
         )
         if not detection["has_changes"]:
             return None
 
         has_layout = bool(detection["layout_diff"].get("has_layout_changes"))
+        has_visual = bool((detection.get("resource_diff") or {}).get("has_visual_changes"))
+        has_api = bool((detection.get("api_diff") or {}).get("has_api_changes"))
         current_snapshot, created = self.storage.save_page_snapshot(
             site_id=site_id,
             page_id=page_id,
@@ -1225,7 +2022,8 @@ class ChangeMonitorService:
             captured_at=state.captured_at,
             processed=processed,
             screenshot_path=current_screenshot_path,
-            force=has_layout,
+            raw_html=state.html,
+            force=bool(has_layout or has_visual or has_api),
         )
         if not created or current_snapshot.snapshot_id == previous_snapshot.snapshot_id:
             return None
@@ -1260,7 +2058,15 @@ class ChangeMonitorService:
                 event = refreshed
         return event
 
-    def _finalize_check(self, target: MonitorTarget, record: MonitorCheckRecord) -> MonitorCheckRecord:
+    def _finalize_check(
+        self,
+        target: MonitorTarget,
+        record: MonitorCheckRecord,
+        *,
+        run_epoch: int | None = None,
+    ) -> MonitorCheckRecord:
+        if self._is_invalidated(target.target_id, run_epoch) or self.storage.get_target(target.target_id) is None:
+            return record
         self.storage.record_check(record)
         self.storage.update_target_schedule(
             target.target_id,
@@ -1312,45 +2118,47 @@ class ChangeMonitorService:
             for page in existing_by_url.values()
             if page.discovery_status == "failed"
         ]
+        persist_lock = threading.Lock()
+        persisted_urls: set[str] = set()
+        accessible_count = 0
+        root_error: str | None = None
 
-        try:
-            running_loop = asyncio.get_running_loop()
-            if sys.platform == "win32" and not isinstance(running_loop, asyncio.ProactorEventLoop):
-                crawled = await asyncio.to_thread(
-                    _run_discovery_in_proactor,
-                    site.base_url,
-                    effective_max_pages,
-                    self.settings,
-                    allow_private,
-                    retry_urls,
-                )
-            else:
-                crawled = await _discover_site_with_playwright(
-                    site.base_url,
-                    max_pages=effective_max_pages,
-                    settings=self.settings,
-                    allow_private_urls=allow_private,
-                    retry_urls=retry_urls,
-                )
+        def _compute_priority_next_run(priority: PagePriority) -> str:
+            if priority == "high":
+                return utc_now_iso()
+            delay_seconds = 2 if priority == "medium" else min(effective_interval, 8)
+            return (
+                (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
+                .replace(microsecond=0)
+                .isoformat()
+            )
 
-            current_site = self.storage.get_site(site_id)
-            if current_site is None or current_site.status != "discovering":
-                status_obj = self.storage.get_site_discovery_status(site_id)
-                if status_obj is not None:
-                    return status_obj
-                raise KeyError(f"Registered site '{site_id}' no longer exists.")
+        def _persist_discovered_item(
+            item: dict[str, Any],
+            *,
+            check_site_discovering: bool,
+        ) -> None:
+            nonlocal accessible_count, root_error
+            page_url = str(item["url"])
+            discovery_status = item["discovery_status"]
+            title = str(item.get("title") or "")
+            crawl_depth = int(item.get("crawl_depth") or 0)
+            priority: PagePriority = item.get("priority") or classify_page_priority(
+                page_url,
+                title=title,
+                crawl_depth=crawl_depth,
+            )[0]
 
-            existing_by_url = {
-                page.url: page for page in self.storage.list_discovered_pages(site_id)
-            }
-            accessible_count = 0
-            root_error: str | None = None
+            with persist_lock:
+                if page_url in persisted_urls:
+                    return
+                if check_site_discovering:
+                    live_site = self.storage.get_site(site_id)
+                    if live_site is None or live_site.status != "discovering":
+                        return
+                persisted_urls.add(page_url)
 
-            for item in crawled:
-                page_url = str(item["url"])
-                discovery_status = item["discovery_status"]
                 target_id: str | None = None
-
                 if discovery_status == "discovered":
                     accessible_count += 1
                     if register_for_monitoring:
@@ -1367,27 +2175,72 @@ class ChangeMonitorService:
                             target = self.register_target(
                                 MonitorTargetConfig(
                                     url=page_url,
-                                    name=str(item["title"] or page_url),
+                                    name=title or page_url,
                                     interval_preset="custom",
                                     custom_interval_seconds=effective_interval,
                                     allow_private_urls=site.allow_private_urls,
+                                    priority=priority,
+                                    initial_next_run_at=_compute_priority_next_run(priority),
                                     enabled=True,
                                 )
                             )
                             target_id = target.target_id
-                elif item["crawl_depth"] == 0 and root_error is None:
+                elif crawl_depth == 0 and root_error is None:
                     root_error = item.get("error_details")
 
                 self.storage.upsert_discovered_page(
                     site_id=site_id,
                     url=page_url,
-                    title=str(item["title"]),
-                    crawl_depth=int(item["crawl_depth"]),
+                    title=title,
+                    crawl_depth=crawl_depth,
+                    priority=priority,
                     discovery_status=discovery_status,
                     http_status=item.get("http_status"),
                     error_details=item.get("error_details"),
                     monitor_target_id=target_id,
                 )
+
+        def _on_page_discovered(item: dict[str, Any]) -> None:
+            if not cancel_event.is_set():
+                _persist_discovered_item(item, check_site_discovering=True)
+
+        cancel_event = threading.Event()
+        self._discovery_cancel_events[site_id] = cancel_event
+        try:
+            running_loop = asyncio.get_running_loop()
+            if sys.platform == "win32" and not isinstance(running_loop, asyncio.ProactorEventLoop):
+                crawled = await asyncio.to_thread(
+                    _run_discovery_in_proactor,
+                    site.base_url,
+                    effective_max_pages,
+                    self.settings,
+                    allow_private,
+                    retry_urls,
+                    _on_page_discovered,
+                    cancel_event,
+                )
+            else:
+                crawled = await _discover_site_with_playwright(
+                    site.base_url,
+                    max_pages=effective_max_pages,
+                    settings=self.settings,
+                    allow_private_urls=allow_private,
+                    retry_urls=retry_urls,
+                    on_page_discovered=_on_page_discovered,
+                    cancel_event=cancel_event,
+                )
+
+            current_site = self.storage.get_site(site_id)
+            if current_site is None or cancel_event.is_set():
+                raise asyncio.CancelledError(f"Discovery cancelled or site '{site_id}' removed.")
+            if current_site.status != "discovering":
+                status_obj = self.storage.get_site_discovery_status(site_id)
+                if status_obj is not None:
+                    return status_obj
+                raise KeyError(f"Registered site '{site_id}' no longer exists.")
+
+            for item in crawled:
+                _persist_discovered_item(item, check_site_discovering=False)
 
             final_status = "failed" if accessible_count == 0 and root_error else "completed"
             self.storage.update_site_discovery_state(
@@ -1396,6 +2249,8 @@ class ChangeMonitorService:
                 discovery_completed_at=utc_now_iso(),
                 discovery_error=root_error if final_status == "failed" else None,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.exception("Site discovery failed for %s", site.base_url)
             self.storage.update_site_discovery_state(
@@ -1404,10 +2259,607 @@ class ChangeMonitorService:
                 discovery_completed_at=utc_now_iso(),
                 discovery_error=str(exc),
             )
+        finally:
+            cancel_event.set()
+            if self._discovery_cancel_events.get(site_id) is cancel_event:
+                self._discovery_cancel_events.pop(site_id, None)
 
         status_obj = self.storage.get_site_discovery_status(site_id)
         assert status_obj is not None
         return status_obj
+
+    def _build_scan_page_result_from_check(
+        self,
+        *,
+        scan: ScanRunRecord,
+        page_id: str | None,
+        target_id: str | None,
+        url: str,
+        title: str,
+        check_record: MonitorCheckRecord,
+    ) -> ScanPageResultRecord:
+        """Build human-readable ScanPageResultRecord strictly from real backend detection records."""
+        result_id = str(uuid.uuid4())
+        include_shots = scan.include_screenshots
+
+        if check_record.status in {"failed", "blocked"}:
+            return ScanPageResultRecord(
+                result_id=result_id,
+                scan_id=scan.scan_id,
+                page_id=page_id,
+                target_id=target_id,
+                url=url,
+                title=title or url,
+                result_status="failed",
+                check_id=check_record.check_id,
+                previous_snapshot_id=check_record.baseline_snapshot_id,
+                previous_version_number=check_record.baseline_version_number,
+                screenshot_generation_status=check_record.screenshot_generation_status,
+                summary_lines=[
+                    check_record.error_details or "Page could not be captured during this scan."
+                ],
+                error_details=check_record.error_details or "Capture failed.",
+                detected_at=check_record.completed_at or check_record.checked_at,
+            )
+
+        if check_record.status == "baseline_saved":
+            snap_id = check_record.new_snapshot_id or check_record.baseline_snapshot_id
+            snap_obj = self.storage.get_page_snapshot_by_id(snap_id) if snap_id else None
+            shot_url = (
+                f"/api/snapshots/{snap_id}/screenshot"
+                if include_shots and snap_id and snap_obj and snap_obj.screenshot_path
+                else None
+            )
+            ver = snap_obj.version_number if snap_obj else (check_record.new_version_number or 1)
+            cap_at = snap_obj.captured_at if snap_obj else (check_record.completed_at or check_record.checked_at)
+            return ScanPageResultRecord(
+                result_id=result_id,
+                scan_id=scan.scan_id,
+                page_id=page_id,
+                target_id=target_id,
+                url=url,
+                title=check_record.page_title or title or url,
+                result_status="baseline",
+                check_id=check_record.check_id,
+                current_snapshot_id=snap_id,
+                current_version_number=ver,
+                screenshot_generation_status=check_record.screenshot_generation_status,
+                previous_captured_at=None,
+                current_captured_at=cap_at,
+                comparison_label="Not available",
+                snapshot_screenshot_url=shot_url,
+                summary_lines=[
+                    f"Initial baseline created (v{ver}) — no previous capture available."
+                ],
+                detected_at=check_record.completed_at or check_record.checked_at,
+            )
+
+        if check_record.status == "unchanged":
+            snap_id = check_record.baseline_snapshot_id
+            snap_obj = self.storage.get_page_snapshot_by_id(snap_id) if snap_id else None
+            shot_url = (
+                f"/api/snapshots/{snap_id}/screenshot"
+                if include_shots and snap_id and snap_obj and snap_obj.screenshot_path
+                else None
+            )
+            return ScanPageResultRecord(
+                result_id=result_id,
+                scan_id=scan.scan_id,
+                page_id=page_id,
+                target_id=target_id,
+                url=url,
+                title=check_record.page_title or title or url,
+                result_status="unchanged",
+                check_id=check_record.check_id,
+                previous_snapshot_id=snap_id,
+                current_snapshot_id=snap_id,
+                previous_version_number=snap_obj.version_number if snap_obj else check_record.baseline_version_number,
+                current_version_number=snap_obj.version_number if snap_obj else check_record.baseline_version_number,
+                screenshot_generation_status=check_record.screenshot_generation_status,
+                previous_captured_at=snap_obj.captured_at if snap_obj else None,
+                current_captured_at=check_record.completed_at or check_record.checked_at,
+                comparison_label="Previous successful capture",
+                snapshot_screenshot_url=shot_url,
+                summary_lines=["Unchanged — no content, HTML, image, CSS/visual, or API changes detected."],
+                detected_at=check_record.completed_at or check_record.checked_at,
+            )
+
+        # Changed page: synthesize accurate, non-hardcoded diff counts, categories, and details.
+        curr_snap = (
+            self.storage.get_page_snapshot_by_id(check_record.new_snapshot_id)
+            if check_record.new_snapshot_id
+            else (self.storage.get_latest_page_snapshot(page_id) if page_id else None)
+        )
+        prev_snap = (
+            self.storage.get_page_snapshot_by_id(check_record.baseline_snapshot_id)
+            if check_record.baseline_snapshot_id
+            else None
+        )
+        matched_event: ChangeEventRecord | None = None
+        if page_id:
+            for ev in self.storage.list_change_events(page_id=page_id, limit=5, offset=0):
+                if curr_snap and ev.current_snapshot_id == curr_snap.snapshot_id:
+                    matched_event = ev
+                    break
+        evidence = (
+            self.storage.get_change_evidence_by_event(matched_event.event_id)
+            if matched_event is not None
+            else None
+        )
+
+        details: list[dict[str, Any]] = []
+        summary_lines: list[str] = []
+        flags = {"text": False, "html": False, "image": False, "css_visual": False, "api": False}
+
+        for sem in check_record.semantic_changes:
+            is_price = sem.change_type == "price_changed"
+            flags["text"] = True
+            details.append(
+                {
+                    "category": "Text Changes",
+                    "what": sem.summary,
+                    "where": sem.parent_context or sem.selector_hint or "Page content",
+                    "previous_value": sem.old_value,
+                    "current_value": sem.new_value,
+                    "kind": "price" if is_price else sem.change_type,
+                }
+            )
+
+        content_changes_n = len(check_record.semantic_changes)
+        visual_changes_n = len(check_record.changed_regions)
+
+        if prev_snap is not None and curr_snap is not None:
+            merkle_diff = compare_merkle_hashes(prev_snap, curr_snap)
+            affected = set(merkle_diff.get("affected_sections", []))
+            entity_changes = compare_structured_entities(
+                prev_snap,
+                curr_snap,
+                target_sections=affected if merkle_diff.get("page_changed") else set(),
+            )
+            layout_diff = detect_layout_changes(
+                prev_snap,
+                curr_snap,
+                position_threshold_px=self.settings.layout_position_threshold_px,
+                size_threshold_px=self.settings.layout_size_threshold_px,
+                major_shift_ratio=self.settings.layout_major_shift_ratio,
+            )
+            resource_diff = compare_visual_resources_and_styles(prev_snap, curr_snap)
+            api_diff = compare_api_snapshots(prev_snap, curr_snap)
+
+            elem_diff = merkle_diff.get("element_diff") or {}
+            added_elems = merkle_diff.get("added_elements") or elem_diff.get("added_elements") or []
+            removed_elems = merkle_diff.get("removed_elements") or elem_diff.get("removed_elements") or []
+            modified_elems = merkle_diff.get("modified_elements") or elem_diff.get("modified_elements") or []
+            has_struct_change = bool(
+                merkle_diff.get("added_sections")
+                or merkle_diff.get("removed_sections")
+                or merkle_diff.get("changed_sections")
+                or added_elems
+                or removed_elems
+                or modified_elems
+            )
+            if has_struct_change:
+                flags["html"] = True
+                for sec in merkle_diff.get("added_sections", [])[:4]:
+                    details.append(
+                        {
+                            "category": "HTML / Structure",
+                            "what": f"Added page section '{sec}'",
+                            "where": sec,
+                            "previous_value": None,
+                            "current_value": sec,
+                            "kind": "added_section",
+                        }
+                    )
+                for sec in merkle_diff.get("removed_sections", [])[:4]:
+                    details.append(
+                        {
+                            "category": "HTML / Structure",
+                            "what": f"Removed page section '{sec}'",
+                            "where": sec,
+                            "previous_value": sec,
+                            "current_value": None,
+                            "kind": "removed_section",
+                        }
+                    )
+                for elem in modified_elems[:6]:
+                    details.append(
+                        {
+                            "category": "HTML / Structure",
+                            "what": f"Modified element '{elem.get('element_id')}' ({elem.get('element_type')})",
+                            "where": str(elem.get("component_id") or "Page"),
+                            "previous_value": elem.get("previous_hash"),
+                            "current_value": elem.get("current_hash"),
+                            "kind": "modified_element",
+                        }
+                    )
+                if not added_elems and not removed_elems and not modified_elems:
+                    for sec in merkle_diff.get("changed_sections", [])[:4]:
+                        details.append(
+                            {
+                                "category": "HTML / Structure",
+                                "what": f"DOM structure or attributes updated in '{sec}'",
+                                "where": sec,
+                                "previous_value": (prev_snap.section_hashes or {}).get(sec),
+                                "current_value": (curr_snap.section_hashes or {}).get(sec),
+                                "kind": "changed_section",
+                            }
+                        )
+
+            for ch in entity_changes[:12]:
+                etype = str(ch.get("entity_type") or "item")
+                kind = str(ch.get("change_kind") or "modified")
+                field_name = str(ch.get("change_field") or "")
+                if etype == "images":
+                    flags["image"] = True
+                    cat_label = "Image Changes"
+                elif etype in {"products", "prices"}:
+                    flags["text"] = True
+                    flags["html"] = True
+                    cat_label = "Text Changes"
+                elif etype in {"links", "buttons", "categories", "filters"}:
+                    if field_name in {"href", "disabled", "action", "method", "fields"}:
+                        flags["html"] = True
+                        cat_label = "HTML / Structure"
+                    else:
+                        flags["text"] = True
+                        flags["html"] = True
+                        cat_label = "Text Changes"
+                else:
+                    flags["html"] = True
+                    cat_label = "HTML / Structure"
+                details.append(
+                    {
+                        "category": cat_label,
+                        "what": f"{etype.title()} '{ch.get('entity_key')}' {kind}",
+                        "where": str(ch.get("component_id") or "Page"),
+                        "previous_value": ch.get("before"),
+                        "current_value": ch.get("after"),
+                        "kind": kind,
+                    }
+                )
+            if not check_record.semantic_changes:
+                content_changes_n += len(entity_changes)
+                if merkle_diff.get("page_changed") and content_changes_n == 0 and not api_diff.get("has_api_changes"):
+                    if prev_snap.dom_content_hash != curr_snap.dom_content_hash:
+                        flags["text"] = True
+                    else:
+                        flags["html"] = True
+                    content_changes_n = 1
+
+            for rchange in resource_diff.get("changes", []):
+                rkind = str(rchange.get("kind") or "")
+                if rkind in {"image_replaced", "image_dimensions_changed"}:
+                    flags["image"] = True
+                    cat_label = "Image Changes"
+                else:
+                    flags["css_visual"] = True
+                    cat_label = "CSS / Visual"
+                details.append(
+                    {
+                        "category": cat_label,
+                        "what": str(rchange.get("detail") or rkind.replace("_", " ").capitalize()),
+                        "where": str(rchange.get("selector") or "Page styles"),
+                        "previous_value": rchange.get("before"),
+                        "current_value": rchange.get("after"),
+                        "kind": rkind,
+                    }
+                )
+
+            if layout_diff.get("has_layout_changes"):
+                flags["css_visual"] = True
+                for kind_key in ("visibility_changes", "position_changes", "size_changes"):
+                    for litem in (layout_diff.get(kind_key) or [])[:5]:
+                        details.append(
+                            {
+                                "category": "CSS / Visual",
+                                "what": f"{kind_key.replace('_', ' ').title()} on {litem.get('selector')}",
+                                "where": str(litem.get("parent_component") or "Page layout"),
+                                "previous_value": litem.get("before"),
+                                "current_value": litem.get("after"),
+                                "kind": kind_key,
+                            }
+                        )
+                visual_changes_n = max(
+                    visual_changes_n,
+                    len(resource_diff.get("changes", []))
+                    + len(layout_diff.get("position_changes", []))
+                    + len(layout_diff.get("size_changes", []))
+                    + len(layout_diff.get("visibility_changes", [])),
+                )
+            elif resource_diff.get("changes"):
+                visual_changes_n = max(visual_changes_n, len(resource_diff.get("changes", [])))
+
+            if api_diff.get("has_api_changes"):
+                flags["api"] = True
+                for aitem in (api_diff.get("changes") or [])[:10]:
+                    details.append(
+                        {
+                            "category": "API / Data",
+                            "what": f"API {aitem.get('kind', 'updated')} at {aitem.get('path', 'payload')}",
+                            "where": str(aitem.get("endpoint") or "Public JSON endpoint"),
+                            "previous_value": aitem.get("before"),
+                            "current_value": aitem.get("after"),
+                            "kind": str(aitem.get("kind") or "modified"),
+                        }
+                    )
+                content_changes_n += len(api_diff.get("changes") or [])
+
+        if evidence and len(evidence.changed_regions) > 0:
+            flags["css_visual"] = True
+            visual_changes_n = max(visual_changes_n, len(evidence.changed_regions))
+            if not any(d.get("category") == "CSS / Visual" for d in details):
+                details.append(
+                    {
+                        "category": "CSS / Visual",
+                        "what": f"Visual pixel differences detected ({len(evidence.changed_regions)} region(s))",
+                        "where": "Rendered viewport / full page",
+                        "previous_value": "Baseline screenshot",
+                        "current_value": (
+                            f"{evidence.difference_percentage:.2f}% pixel difference"
+                            if evidence.difference_percentage is not None
+                            else "Visual difference"
+                        ),
+                        "kind": "visual_pixel_changed",
+                    }
+                )
+
+        if matched_event and matched_event.classification_reason:
+            summary_lines.append(matched_event.classification_reason)
+        if content_changes_n > 0:
+            summary_lines.append(
+                f"{content_changes_n} content/data change{'s' if content_changes_n != 1 else ''} detected."
+            )
+        if visual_changes_n > 0:
+            summary_lines.append(
+                f"{visual_changes_n} visual/style difference{'s' if visual_changes_n != 1 else ''} detected."
+            )
+        for d in details[:3]:
+            if d["what"] and d["what"] not in summary_lines:
+                prev_v = d.get("previous_value")
+                curr_v = d.get("current_value")
+                if isinstance(prev_v, str) and isinstance(curr_v, str) and len(prev_v) < 80 and len(curr_v) < 80:
+                    summary_lines.append(f'{d["what"]}: "{prev_v}" → "{curr_v}"')
+                else:
+                    summary_lines.append(d["what"])
+
+        before_url = (
+            f"/api/events/{matched_event.event_id}/evidence/before"
+            if include_shots and matched_event and evidence and evidence.before_screenshot_path
+            else None
+        )
+        after_url = (
+            f"/api/events/{matched_event.event_id}/evidence/after"
+            if include_shots and matched_event and evidence and evidence.after_screenshot_path
+            else None
+        )
+        diff_url = (
+            f"/api/events/{matched_event.event_id}/evidence/diff"
+            if include_shots and matched_event and evidence and evidence.diff_screenshot_path
+            else None
+        )
+        snap_shot_url = (
+            f"/api/snapshots/{curr_snap.snapshot_id}/screenshot"
+            if include_shots and curr_snap and curr_snap.screenshot_path
+            else None
+        )
+
+        return ScanPageResultRecord(
+            result_id=result_id,
+            scan_id=scan.scan_id,
+            page_id=page_id,
+            target_id=target_id,
+            url=url,
+            title=check_record.page_title or title or url,
+            result_status="changed",
+            check_id=check_record.check_id,
+            previous_snapshot_id=prev_snap.snapshot_id if prev_snap else check_record.baseline_snapshot_id,
+            current_snapshot_id=curr_snap.snapshot_id if curr_snap else check_record.new_snapshot_id,
+            event_id=matched_event.event_id if matched_event else None,
+            previous_version_number=prev_snap.version_number if prev_snap else check_record.baseline_version_number,
+            current_version_number=curr_snap.version_number if curr_snap else check_record.new_version_number,
+            content_change_count=content_changes_n,
+            visual_change_count=visual_changes_n,
+            change_categories=list(check_record.change_categories),
+            category_flags=flags,
+            summary_lines=summary_lines,
+            change_details=details,
+            screenshot_generation_status=(
+                evidence.screenshot_generation_status
+                if evidence is not None
+                else check_record.screenshot_generation_status
+            ),
+            severity=matched_event.severity if matched_event else None,
+            previous_captured_at=prev_snap.captured_at if prev_snap else None,
+            current_captured_at=(
+                curr_snap.captured_at
+                if curr_snap
+                else (check_record.completed_at or check_record.checked_at)
+            ),
+            comparison_label="Previous successful capture",
+            before_screenshot_url=before_url,
+            after_screenshot_url=after_url,
+            diff_screenshot_url=diff_url,
+            snapshot_screenshot_url=snap_shot_url,
+            detected_at=matched_event.detected_at if matched_event else (check_record.completed_at or check_record.checked_at),
+        )
+
+    async def run_site_scan(self, scan_id: str) -> ScanRunRecord | None:
+        """Execute a complete scan run (site discovery + per-page checks) and persist ScanPageResults."""
+        run_epoch = self._mutation_epoch
+        scan = self.storage.get_scan_run(scan_id)
+        if scan is None:
+            return None
+
+        baseline_desc = "Previous successful capture"
+
+        def _scan_invalidated() -> bool:
+            return (
+                run_epoch < self._global_invalidated_before_epoch
+                or self.storage.get_scan_run(scan_id) is None
+            )
+
+        try:
+            if _scan_invalidated():
+                return None
+            site = self.storage.get_site_by_base_url(scan.url)
+            if site is None:
+                site = self.storage.register_site(
+                    SiteRegisterRequest(
+                        url=scan.url,
+                        max_pages=scan.max_pages,
+                        monitor_interval_seconds=60,
+                        allow_private_urls=self.settings.allow_private_urls,
+                    )
+                )
+            self.storage.update_scan_run(
+                scan_id,
+                site_id=site.site_id,
+                baseline_description=baseline_desc,
+            )
+
+            await self.discover_site(
+                site.site_id,
+                max_pages=scan.max_pages,
+                monitor_interval_seconds=site.monitor_interval_seconds,
+                register_for_monitoring=True,
+            )
+            if _scan_invalidated():
+                return None
+
+            pages_to_scan = self.storage.list_discovered_pages(site.site_id)[: scan.max_pages]
+            if not pages_to_scan:
+                latest_site = self.storage.get_site(site.site_id)
+                err_msg = (
+                    (latest_site.discovery_error if latest_site else None)
+                    or "No accessible pages were discovered for this website."
+                )
+                return self.storage.update_scan_run(
+                    scan_id,
+                    status="failed",
+                    baseline_description="Not available",
+                    completed_at=utc_now_iso(),
+                    error_details=err_msg,
+                )
+
+            sem = asyncio.Semaphore(self.settings.max_concurrent_checks)
+            lock = asyncio.Lock()
+            counts = {"scanned": 0, "changed": 0, "unchanged": 0, "failed": 0, "baseline": 0}
+            prev_capture_times: list[str] = []
+            curr_capture_times: list[str] = []
+
+            async def _scan_one(page: Any) -> None:
+                async with sem:
+                    current_scan = self.storage.get_scan_run(scan_id)
+                    if current_scan is None:
+                        return
+                    if page.discovery_status == "failed" or not page.monitor_target_id:
+                        res = ScanPageResultRecord(
+                            result_id=str(uuid.uuid4()),
+                            scan_id=scan_id,
+                            page_id=page.page_id,
+                            target_id=page.monitor_target_id,
+                            url=page.url,
+                            title=page.title or page.url,
+                            result_status="failed",
+                            screenshot_generation_status="skipped_failed",
+                            comparison_label="Not available",
+                            summary_lines=[page.error_details or "Page could not be reached during discovery."],
+                            error_details=page.error_details or "Page inaccessible.",
+                            detected_at=utc_now_iso(),
+                        )
+                    else:
+                        try:
+                            # Automatic comparison rule: always compare against immediately previous successful snapshot.
+                            latest_snap = self.storage.get_latest_page_snapshot(page.monitor_target_id)
+                            if latest_snap is not None and not latest_snap.is_active_baseline:
+                                self.storage.restore_page_baseline(page.page_id, latest_snap.snapshot_id)
+                            chk = await self.run_check(page.monitor_target_id, force_visual_check=True)
+                            res = self._build_scan_page_result_from_check(
+                                scan=current_scan,
+                                page_id=page.page_id,
+                                target_id=page.monitor_target_id,
+                                url=page.url,
+                                title=page.title,
+                                check_record=chk,
+                            )
+                        except Exception as exc:
+                            res = ScanPageResultRecord(
+                                result_id=str(uuid.uuid4()),
+                                scan_id=scan_id,
+                                page_id=page.page_id,
+                                target_id=page.monitor_target_id,
+                                url=page.url,
+                                title=page.title or page.url,
+                                result_status="failed",
+                                screenshot_generation_status="skipped_failed",
+                                comparison_label="Not available",
+                                summary_lines=[str(exc)],
+                                error_details=str(exc),
+                                detected_at=utc_now_iso(),
+                            )
+
+                    self.storage.upsert_scan_page_result(res)
+                    async with lock:
+                        counts["scanned"] += 1
+                        if res.result_status == "changed":
+                            counts["changed"] += 1
+                        elif res.result_status == "failed":
+                            counts["failed"] += 1
+                        elif res.result_status == "baseline":
+                            counts["baseline"] += 1
+                            counts["unchanged"] += 1
+                        else:
+                            counts["unchanged"] += 1
+                        if res.previous_captured_at:
+                            prev_capture_times.append(res.previous_captured_at)
+                        if res.current_captured_at:
+                            curr_capture_times.append(res.current_captured_at)
+                        self.storage.update_scan_run(
+                            scan_id,
+                            pages_scanned=counts["scanned"],
+                            changed_count=counts["changed"],
+                            unchanged_count=counts["unchanged"],
+                            failed_count=counts["failed"],
+                        )
+
+            await asyncio.gather(*(_scan_one(p) for p in pages_to_scan))
+            if _scan_invalidated():
+                return None
+            final_status: Literal["completed", "failed"] = (
+                "failed" if counts["scanned"] > 0 and counts["failed"] == counts["scanned"] else "completed"
+            )
+            completed_ts = utc_now_iso()
+            prev_ts = max(prev_capture_times) if prev_capture_times else None
+            curr_ts = max(curr_capture_times) if curr_capture_times else completed_ts
+            if counts["baseline"] > 0 and counts["baseline"] == (counts["scanned"] - counts["failed"]):
+                final_desc = "Initial baseline created"
+            elif prev_ts is not None:
+                final_desc = "Previous successful capture"
+            else:
+                final_desc = "Not available"
+            return self.storage.update_scan_run(
+                scan_id,
+                status=final_status,
+                baseline_description=final_desc,
+                pages_scanned=counts["scanned"],
+                changed_count=counts["changed"],
+                unchanged_count=counts["unchanged"],
+                failed_count=counts["failed"],
+                previous_captured_at=prev_ts,
+                current_captured_at=curr_ts,
+                completed_at=completed_ts,
+            )
+        except Exception as exc:
+            if _scan_invalidated():
+                return None
+            logger.exception("Site scan failed for %s", scan.url)
+            return self.storage.update_scan_run(
+                scan_id,
+                status="failed",
+                completed_at=utc_now_iso(),
+                error_details=str(exc),
+            )
 
 
 class MonitorScheduler:
@@ -1427,16 +2879,25 @@ class MonitorScheduler:
 
     async def run_due_targets(self, now_iso: str | None = None) -> list[MonitorCheckRecord]:
         """Run checks for all enabled due targets, skipping any target already in flight."""
+        if self._stop_event.is_set():
+            return []
+        stop_event = self._stop_event
         due_targets = [
             t
             for t in self.service.storage.list_due_targets(now_iso=now_iso)
             if t.target_id not in self.service.active_targets
         ]
-        if not due_targets:
+        if not due_targets or stop_event.is_set():
             return []
 
         async def _guarded_run(target_id: str) -> MonitorCheckRecord | None:
+            if stop_event.is_set():
+                return None
             async with self._semaphore:
+                if stop_event.is_set():
+                    return None
+                if self.service.storage.get_target(target_id) is None:
+                    return None
                 try:
                     return await self.service.run_check(target_id)
                 except Exception:
@@ -1447,14 +2908,19 @@ class MonitorScheduler:
         return [item for item in results if item is not None]
 
     async def _loop(self) -> None:
-        while not self._stop_event.is_set():
+        stop_event = self._stop_event
+        while not stop_event.is_set():
             try:
                 await self.run_due_targets()
+            except asyncio.CancelledError:
+                break
             except Exception:
                 logger.exception("Error during monitor scheduler tick.")
-            with suppress(TimeoutError):
+            if stop_event.is_set():
+                break
+            with suppress(TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(
-                    self._stop_event.wait(),
+                    stop_event.wait(),
                     timeout=self.poll_interval_seconds,
                 )
 
@@ -1462,13 +2928,19 @@ class MonitorScheduler:
         """Start the isolated background monitoring loop when explicitly requested."""
         if self._task is not None and not self._task.done():
             return
-        self._stop_event.clear()
+        self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop())
 
-    async def stop(self) -> None:
-        """Stop the monitoring scheduler gracefully."""
+    async def stop(self, *, timeout_seconds: float | None = None) -> None:
+        """Stop the monitoring scheduler, optionally bounding wait time for in-flight threads."""
         self._stop_event.set()
-        if self._task is not None:
-            with suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        task = self._task
+        self._task = None
+        if task is not None:
+            if timeout_seconds is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(task, timeout=max(0.05, timeout_seconds))
+            else:
+                with suppress(asyncio.CancelledError):
+                    await task

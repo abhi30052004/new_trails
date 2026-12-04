@@ -1,380 +1,273 @@
 import { useCallback, useEffect, useState } from "react";
+import { Camera, RefreshCw, Trash2 } from "lucide-react";
 import {
-  Activity,
-  AlertTriangle,
-  Camera,
-  FileSearch,
-  Globe,
-  Image as ImageIcon,
-  Layers,
-  LayoutDashboard,
-  Settings as SettingsIcon,
-} from "lucide-react";
-import {
-  fetchDashboardSummary,
+  clearDatabase,
+  deleteScanHistoryEntry,
   fetchHealth,
   fetchMonitorHealth,
+  fetchScanDetail,
+  fetchScans,
   fetchSites,
+  startScan,
 } from "./api";
 import {
-  CaptureSnapshotModal,
   ClearDatabaseModal,
-  RegisterWebsiteModal,
-} from "./components/DashboardModals";
-import {
-  ChangeEventsView,
-  DashboardOverview,
-  DiscoveredPagesView,
-  EvidenceViewer,
-  SnapshotExplorer,
-  SystemStatusSettings,
-  WebsitesManager,
-} from "./components/MonitoringDashboardViews";
-import WebsiteMonitoring from "./components/WebsiteMonitoring";
+  NewScanPanel,
+  ScanDetailsPanel,
+  ScanHistoryPanel,
+  ScreenshotLightboxModal,
+} from "./components/ScanWorkspace";
 import type {
-  DashboardSummary,
-  EventSeverity,
-  HealthResponse,
-  MonitorHealthResponse,
   RegisteredSite,
+  ScanPageResultRecord,
+  ScanRunRecord,
+  ScanStartPayload,
 } from "./types";
 
-type NavSection =
-  | "dashboard"
-  | "websites"
-  | "pages"
-  | "monitoring"
-  | "events"
-  | "evidence"
-  | "snapshots"
-  | "settings";
-
-const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }[] = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { id: "websites", label: "Websites", icon: Globe },
-  { id: "pages", label: "Discovered Pages", icon: Layers },
-  { id: "monitoring", label: "Monitoring", icon: Activity },
-  { id: "events", label: "Change Events", icon: AlertTriangle },
-  { id: "evidence", label: "Evidence Viewer", icon: ImageIcon },
-  { id: "snapshots", label: "Snapshot Explorer", icon: FileSearch },
-  { id: "settings", label: "Settings", icon: SettingsIcon },
-];
-
 export default function App() {
-  const [activeNav, setActiveNav] = useState<NavSection>("dashboard");
-
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [monitorHealth, setMonitorHealth] = useState<MonitorHealthResponse | null>(null);
-  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [scans, setScans] = useState<ScanRunRecord[]>([]);
   const [sites, setSites] = useState<RegisteredSite[]>([]);
-  const [loadingGlobal, setLoadingGlobal] = useState(true);
-  const [backendError, setBackendError] = useState<string | null>(null);
+  const [selectedScanId, setSelectedScanId] = useState<string | null>(null);
+  const [selectedScan, setSelectedScan] = useState<ScanRunRecord | null>(null);
+  const [scanPages, setScanPages] = useState<ScanPageResultRecord[]>([]);
 
-  // Cross-view selection state
-  const [pagesSiteFilter, setPagesSiteFilter] = useState<string | null>(null);
-  const [monitoringTargetId, setMonitoringTargetId] = useState<string | null>(null);
-  const [eventsPageFilter, setEventsPageFilter] = useState<string | null>(null);
-  const [eventsSeverityFilter, setEventsSeverityFilter] = useState<EventSeverity | "">("");
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [selectedSnapshotPageId, setSelectedSnapshotPageId] = useState<string | null>(null);
-  const [registerModalOpen, setRegisterModalOpen] = useState(false);
-  const [captureModalOpen, setCaptureModalOpen] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [submittingScan, setSubmittingScan] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [backendConnected, setBackendConnected] = useState<boolean>(true);
+  const [lightboxState, setLightboxState] = useState<{
+    page: ScanPageResultRecord;
+    mode: "side-by-side" | "overlay";
+  } | null>(null);
   const [clearModalOpen, setClearModalOpen] = useState(false);
-  const [dataVersion, setDataVersion] = useState(0);
+  const [clearingDatabase, setClearingDatabase] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
+  const [resetCounter, setResetCounter] = useState(0);
 
-  const loadGlobalData = useCallback(async () => {
-    setLoadingGlobal(true);
-    setBackendError(null);
+  const loadScansAndSites = useCallback(async () => {
     try {
-      const [h, mh, sum, sitesRes] = await Promise.all([
+      const [h, mh, scansRes, sitesRes] = await Promise.all([
         fetchHealth().catch(() => null),
         fetchMonitorHealth().catch(() => null),
-        fetchDashboardSummary(),
-        fetchSites(),
+        fetchScans(50),
+        fetchSites().catch(() => ({ total: 0, sites: [] as RegisteredSite[] })),
       ]);
-      setHealth(h);
-      setMonitorHealth(mh);
-      setSummary(sum);
+      setBackendConnected(Boolean(h?.database_connected && mh?.database_connected));
+      setScans(scansRes.scans);
       setSites(sitesRes.sites);
-      if (!h?.database_connected || !mh?.database_connected) {
-        setBackendError("Backend or SQLite database reported degraded connectivity.");
-      }
-    } catch (err) {
-      setHealth(null);
-      setMonitorHealth(null);
-      setBackendError(
-        err instanceof Error ? err.message : "Backend API is unreachable."
-      );
+      setSelectedScanId((prev) => {
+        if (prev && scansRes.scans.some((s) => s.scan_id === prev)) return prev;
+        return scansRes.scans[0]?.scan_id ?? null;
+      });
+    } catch {
+      setBackendConnected(false);
     } finally {
-      setLoadingGlobal(false);
+      setLoadingList(false);
+    }
+  }, []);
+
+  const loadSelectedDetail = useCallback(async (scanId: string | null) => {
+    if (!scanId) {
+      setSelectedScan(null);
+      setScanPages([]);
+      return;
+    }
+    setLoadingDetail(true);
+    try {
+      const res = await fetchScanDetail(scanId);
+      setSelectedScan(res.scan);
+      setScanPages(res.pages);
+      setScans((prev) => prev.map((s) => (s.scan_id === res.scan.scan_id ? res.scan : s)));
+    } catch {
+      setSelectedScan(null);
+      setScanPages([]);
+    } finally {
+      setLoadingDetail(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadGlobalData();
-  }, [loadGlobalData]);
+    void loadScansAndSites();
+  }, [loadScansAndSites]);
 
-  // const backendHealthy = Boolean(
-  //   !backendError && health?.database_connected && monitorHealth?.database_connected
-  // );
+  useEffect(() => {
+    void loadSelectedDetail(selectedScanId);
+  }, [selectedScanId, loadSelectedDetail]);
+
+  // Poll live while any scan in history (or the selected scan) is running
+  useEffect(() => {
+    const anyRunning = scans.some((s) => s.status === "running") || selectedScan?.status === "running";
+    if (!anyRunning) return;
+
+    const timer = window.setInterval(() => {
+      void loadScansAndSites();
+      if (selectedScanId) {
+        void loadSelectedDetail(selectedScanId);
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [scans, selectedScan?.status, selectedScanId, loadScansAndSites, loadSelectedDetail]);
+
+  const handleStartScan = async (payload: ScanStartPayload) => {
+    setSubmittingScan(true);
+    setScanError(null);
+    try {
+      const created = await startScan(payload);
+      setScans((prev) => [created, ...prev]);
+      setSelectedScanId(created.scan_id);
+      setSelectedScan(created);
+      setScanPages([]);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : "Failed to start scan.");
+    } finally {
+      setSubmittingScan(false);
+    }
+  };
+
+  const handleRemoveScan = async (scanId: string) => {
+    await deleteScanHistoryEntry(scanId);
+    const remaining = scans.filter((s) => s.scan_id !== scanId);
+    setScans(remaining);
+    if (selectedScanId === scanId) {
+      setSelectedScanId(remaining[0]?.scan_id ?? null);
+    }
+  };
+
+  const handleConfirmClearDatabase = async () => {
+    setClearingDatabase(true);
+    setClearError(null);
+    try {
+      await clearDatabase();
+      setScans([]);
+      setSites([]);
+      setSelectedScanId(null);
+      setSelectedScan(null);
+      setScanPages([]);
+      setScanError(null);
+      setLightboxState(null);
+      setResetCounter((c) => c + 1);
+      setClearModalOpen(false);
+      await loadScansAndSites();
+    } catch (err) {
+      setClearError(err instanceof Error ? err.message : "Failed to clear database.");
+    } finally {
+      setClearingDatabase(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Top Bar */}
+      {/* Compact Header */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-teal-600 text-white shadow-sm">
               <Camera className="h-4 w-4" />
             </div>
             <div>
               <h1 className="text-base font-semibold tracking-tight text-slate-900">
-                SiteWatch Monitoring Platform
+                Website Change Monitor
               </h1>
               <p className="text-xs text-slate-500">
-                Website Discovery, DOM Snapshots, Change Events &amp; Visual Evidence
+                Scan pages, compare baselines, and inspect visual &amp; content differences
               </p>
             </div>
           </div>
 
-          {/*
-          <div className="flex items-center gap-3 text-xs">
+          <div className="flex items-center gap-2.5 text-xs">
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ring-1 ${
-                backendHealthy
-                  ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
-                  : "bg-rose-50 text-rose-700 ring-rose-200"
-              }`}
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ring-1 ${backendConnected
+                ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                : "bg-rose-50 text-rose-700 ring-rose-200"
+                }`}
             >
               <span
-                className={`h-2 w-2 rounded-full ${
-                  backendHealthy ? "bg-emerald-500" : "bg-rose-500"
-                }`}
+                className={`h-1.5 w-1.5 rounded-full ${backendConnected ? "bg-emerald-500" : "bg-rose-500"
+                  }`}
               />
-              {backendHealthy ? "Backend Connected" : "Backend Unreachable"}
+              {backendConnected ? "Connected" : "Offline"}
             </span>
-
-            {monitorHealth && (
-              <span
-                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ring-1 ${
-                  monitorHealth.scheduler.running
-                    ? "bg-sky-50 text-sky-700 ring-sky-200"
-                    : "bg-slate-100 text-slate-600 ring-slate-200"
-                }`}
-              >
-                Scheduler: {monitorHealth.scheduler.running ? "Running" : "Stopped"}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                void loadScansAndSites();
+                if (selectedScanId) void loadSelectedDetail(selectedScanId);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setClearError(null);
+                setClearModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear Database
+            </button>
           </div>
-          */}
         </div>
       </header>
 
-      <div className="mx-auto flex max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:flex-row">
-        {/* Sidebar Navigation */}
-        <aside className="lg:w-56 shrink-0">
-          <nav
-            aria-label="Primary navigation"
-            className="flex gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm lg:flex-col"
-          >
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveNav(item.id)}
-                  className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
-                    active
-                      ? "bg-teal-600 text-white shadow-sm"
-                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-        </aside>
-
-        {/* Main Workspace */}
-        <main className="min-w-0 flex-1">
-          {activeNav === "dashboard" && (
-            <DashboardOverview
-              summary={summary}
-              loading={loadingGlobal}
-              error={backendError}
-              onRefresh={() => void loadGlobalData()}
-              onNavigate={(tab) => setActiveNav(tab)}
-              onOpenEventEvidence={(eventId) => {
-                setSelectedEventId(eventId);
-                setActiveNav("evidence");
-              }}
-              onFilterSeverity={(severity) => {
-                setEventsSeverityFilter(severity);
-                setEventsPageFilter(null);
-                setActiveNav("events");
-              }}
-              onOpenRegisterModal={() => setRegisterModalOpen(true)}
-              onOpenCaptureModal={() => setCaptureModalOpen(true)}
-              onOpenClearModal={() => setClearModalOpen(true)}
-            />
-          )}
-
-          {activeNav === "websites" && (
-            <WebsitesManager
-              key={`websites-${dataVersion}`}
+      {/* Responsive Two-Column Workspace */}
+      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
+          {/* Left Panel: New Scan & Scan History */}
+          <aside className="space-y-5 lg:col-span-4 lg:sticky lg:top-20">
+            <NewScanPanel
               sites={sites}
-              onSitesChanged={async () => {
-                await loadGlobalData();
-                setDataVersion((v) => v + 1);
-              }}
-              onOpenSnapshot={(pageId) => {
-                setSelectedSnapshotPageId(pageId);
-                setActiveNav("snapshots");
-              }}
-              onViewAllPages={(siteId) => {
-                setPagesSiteFilter(siteId);
-                setActiveNav("pages");
-              }}
-              onOpenRegisterModal={() => setRegisterModalOpen(true)}
+              submitting={submittingScan}
+              error={scanError}
+              resetKey={resetCounter}
+              onStartScan={handleStartScan}
             />
-          )}
-
-          {activeNav === "pages" && (
-            <DiscoveredPagesView
-              key={`pages-${dataVersion}`}
-              sites={sites}
-              initialSiteId={pagesSiteFilter}
-              onOpenSnapshots={(pageId) => {
-                setSelectedSnapshotPageId(pageId);
-                setActiveNav("snapshots");
-              }}
-              onOpenEvents={(pageId) => {
-                setEventsPageFilter(pageId);
-                setEventsSeverityFilter("");
-                setActiveNav("events");
-              }}
-              onOpenMonitoring={(targetId) => {
-                setMonitoringTargetId(targetId);
-                setActiveNav("monitoring");
-              }}
-              onPagesChanged={loadGlobalData}
+            <ScanHistoryPanel
+              scans={scans}
+              selectedScanId={selectedScanId}
+              loading={loadingList}
+              onSelectScan={(id) => setSelectedScanId(id)}
+              onRemoveScan={handleRemoveScan}
             />
-          )}
+          </aside>
 
-          {activeNav === "monitoring" && (
-            <WebsiteMonitoring
-              key={`monitoring-${dataVersion}`}
-              initialTargetId={monitoringTargetId}
-              onOpenSnapshots={(pageId) => {
-                setSelectedSnapshotPageId(pageId);
-                setActiveNav("snapshots");
-              }}
-              onOpenEvents={(pageId) => {
-                setEventsPageFilter(pageId);
-                setEventsSeverityFilter("");
-                setActiveNav("events");
-              }}
+          {/* Right Panel: Selected Scan Details, Filters, Scan Summary & Highlighted Screenshots */}
+          <section className="min-w-0 lg:col-span-8">
+            <ScanDetailsPanel
+              scan={selectedScan}
+              pages={scanPages}
+              loading={loadingDetail}
+              hasSites={sites.length > 0}
+              onOpenLightbox={(page, mode = "side-by-side") =>
+                setLightboxState({ page, mode })
+              }
+              onRefreshScan={() => loadSelectedDetail(selectedScanId)}
             />
-          )}
+          </section>
+        </div>
+      </main>
 
-          {activeNav === "events" && (
-            <ChangeEventsView
-              key={`events-${dataVersion}`}
-              sites={sites}
-              initialPageId={eventsPageFilter}
-              initialSeverity={eventsSeverityFilter}
-              onViewEvidence={(eventId) => {
-                setSelectedEventId(eventId);
-                setActiveNav("evidence");
-              }}
-              onInspectSnapshot={(pageId) => {
-                setSelectedSnapshotPageId(pageId);
-                setActiveNav("snapshots");
-              }}
-            />
-          )}
-
-          {activeNav === "evidence" && (
-            <EvidenceViewer
-              key={`evidence-${dataVersion}`}
-              selectedEventId={selectedEventId}
-              onSelectEventId={(eventId) => setSelectedEventId(eventId || null)}
-            />
-          )}
-
-          {activeNav === "snapshots" && (
-            <SnapshotExplorer
-              key={`snapshots-${dataVersion}`}
-              selectedPageId={selectedSnapshotPageId}
-              onSelectPageId={(pageId) => setSelectedSnapshotPageId(pageId || null)}
-              onOpenEventEvidence={(eventId) => {
-                setSelectedEventId(eventId);
-                setActiveNav("evidence");
-              }}
-              onPagesChanged={loadGlobalData}
-            />
-          )}
-
-          {activeNav === "settings" && (
-            <SystemStatusSettings
-              health={health}
-              monitorHealth={monitorHealth}
-              summary={summary}
-              onRefreshSystem={loadGlobalData}
-              onOpenClearModal={() => setClearModalOpen(true)}
-            />
-          )}
-        </main>
-      </div>
-
-      <RegisterWebsiteModal
-        open={registerModalOpen}
-        onClose={() => setRegisterModalOpen(false)}
-        onCompleted={async () => {
-          await loadGlobalData();
-          setDataVersion((v) => v + 1);
-        }}
-      />
-
-      <CaptureSnapshotModal
-        open={captureModalOpen}
-        sites={sites}
-        initialSiteId={pagesSiteFilter}
-        initialPageId={selectedSnapshotPageId}
-        onClose={() => setCaptureModalOpen(false)}
-        onCaptured={async () => {
-          await loadGlobalData();
-          setDataVersion((v) => v + 1);
-        }}
-        onInspectPage={(pageId) => {
-          setSelectedSnapshotPageId(pageId);
-          setActiveNav("snapshots");
-        }}
-        onCompareEvent={(eventId) => {
-          setSelectedEventId(eventId);
-          setActiveNav("evidence");
-        }}
+      <ScreenshotLightboxModal
+        page={lightboxState?.page ?? null}
+        initialMode={lightboxState?.mode ?? "side-by-side"}
+        onClose={() => setLightboxState(null)}
       />
 
       <ClearDatabaseModal
         open={clearModalOpen}
-        sites={sites}
-        onClose={() => setClearModalOpen(false)}
-        onCleared={async (res) => {
-          if (res.scope === "all") {
-            setSelectedEventId(null);
-            setSelectedSnapshotPageId(null);
-            setEventsPageFilter(null);
-            setPagesSiteFilter(null);
-            setMonitoringTargetId(null);
+        clearing={clearingDatabase}
+        error={clearError}
+        onCancel={() => {
+          if (!clearingDatabase) {
+            setClearError(null);
+            setClearModalOpen(false);
           }
-          await loadGlobalData();
-          setDataVersion((v) => v + 1);
         }}
+        onConfirm={handleConfirmClearDatabase}
       />
     </div>
   );

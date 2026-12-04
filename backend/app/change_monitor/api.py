@@ -14,9 +14,13 @@ from fastapi import APIRouter, Body, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from app.config import normalize_http_url, validate_http_url
+
 from .analyzer import (
+    compare_api_snapshots,
     compare_merkle_hashes,
     compare_structured_entities,
+    compare_visual_resources_and_styles,
     detect_layout_changes,
 )
 from .monitor import ChangeMonitorService, MonitorScheduler
@@ -41,6 +45,11 @@ from .storage import (
     PageSnapshotRecord,
     PageSnapshotSummary,
     RegisteredSite,
+    ScanDetailResponse,
+    ScanListResponse,
+    ScanPageResultRecord,
+    ScanRunRecord,
+    ScanStartRequest,
     SemanticChange,
     SiteDiscoveryRequest,
     SiteDiscoveryStatus,
@@ -180,6 +189,30 @@ class MonitoringClearResponse(BaseModel):
     capture_db_preserved: bool = True
 
 
+class DatabaseClearRequest(BaseModel):
+    """Explicit confirmation payload required by POST /api/database/clear."""
+
+    confirm: bool = False
+
+
+class DatabaseClearResponse(BaseModel):
+    """Response payload for POST /api/database/clear."""
+
+    status: str
+    deleted_sites: int = 0
+    deleted_pages: int = 0
+    deleted_targets: int = 0
+    deleted_snapshots: int = 0
+    deleted_versions: int = 0
+    deleted_checks: int = 0
+    deleted_events: int = 0
+    deleted_evidence: int = 0
+    deleted_scans: int = 0
+    deleted_scan_pages: int = 0
+    deleted_artifact_dirs: int = 0
+    database_preserved: bool = True
+
+
 class SiteDeleteResponse(BaseModel):
     """Response payload for DELETE /api/sites/{site_id}."""
 
@@ -244,9 +277,51 @@ class EventComparisonResponse(BaseModel):
     modified_elements: list[dict[str, Any]] = Field(default_factory=list)
     entity_changes: list[dict[str, Any]] = Field(default_factory=list)
     layout_diff: dict[str, Any] = Field(default_factory=dict)
+    visual_resource_diff: dict[str, Any] = Field(default_factory=dict)
+    api_diff: dict[str, Any] = Field(default_factory=dict)
     previous_dom_snippet: str = ""
     current_dom_snippet: str = ""
     unified_dom_diff: list[str] = Field(default_factory=list)
+
+
+class SnapshotComparisonResponse(BaseModel):
+    """Comparison payload between any two historical snapshots of a page."""
+
+    page_id: str
+    previous_snapshot_id: str
+    current_snapshot_id: str
+    previous_version_number: int
+    current_version_number: int
+    previous_captured_at: str
+    current_captured_at: str
+    previous_page_hash: str
+    current_page_hash: str
+    previous_components: list[dict[str, Any]] = Field(default_factory=list)
+    current_components: list[dict[str, Any]] = Field(default_factory=list)
+    added_sections: list[str] = Field(default_factory=list)
+    removed_sections: list[str] = Field(default_factory=list)
+    changed_sections: list[str] = Field(default_factory=list)
+    added_elements: list[dict[str, Any]] = Field(default_factory=list)
+    removed_elements: list[dict[str, Any]] = Field(default_factory=list)
+    modified_elements: list[dict[str, Any]] = Field(default_factory=list)
+    entity_changes: list[dict[str, Any]] = Field(default_factory=list)
+    layout_diff: dict[str, Any] = Field(default_factory=dict)
+    visual_resource_diff: dict[str, Any] = Field(default_factory=dict)
+    api_diff: dict[str, Any] = Field(default_factory=dict)
+    previous_dom_snippet: str = ""
+    current_dom_snippet: str = ""
+    unified_dom_diff: list[str] = Field(default_factory=list)
+
+
+class BaselineRestoreResponse(BaseModel):
+    """Response payload for POST /api/pages/{page_id}/snapshots/{snapshot_id}/restore."""
+
+    status: str
+    page_id: str
+    target_id: str
+    restored_snapshot_id: str
+    restored_version_number: int
+    previous_active_version_number: int | None = None
 
 
 class _MonitorRuntime:
@@ -549,10 +624,11 @@ def create_site_router(
         target_ids: list[str] | None = None,
         fn: Any,
     ) -> Any:
-        """Stop active discovery/scheduler work and drain in-flight target checks before mutating DB."""
+        """Invalidate inflight tasks, stop scheduler/discovery quickly, and run DB/disk mutation off the event loop."""
+        runtime.service.invalidate_inflight(site_id=site_id, target_ids=target_ids)
         was_running = get_monitor_scheduler_status(runtime.scheduler)["running"]
         if was_running:
-            await runtime.scheduler.stop()
+            await runtime.scheduler.stop(timeout_seconds=0.4)
 
         try:
             tasks_to_cancel: list[asyncio.Task[Any]] = []
@@ -565,20 +641,14 @@ def create_site_router(
 
             for task in tasks_to_cancel:
                 task.cancel()
-            for task in tasks_to_cancel:
+            if tasks_to_cancel:
                 with suppress(BaseException):
-                    await task
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks_to_cancel, return_exceptions=True),
+                        timeout=0.4,
+                    )
 
-            wait_targets = (
-                list(target_ids)
-                if target_ids is not None
-                else list(runtime.service.active_targets)
-            )
-            for tid in wait_targets:
-                async with runtime.service._get_target_lock(tid):
-                    pass
-
-            return fn()
+            return await asyncio.to_thread(fn)
         finally:
             if was_running:
                 runtime.scheduler.start()
@@ -943,10 +1013,13 @@ def create_site_router(
         storage_root = runtime.storage.settings.storage_dir.resolve()
         targets_root = (storage_root / "targets").resolve()
         resolved = runtime.storage.resolve_artifact_path(stored_path).resolve()
+        allowed_names = {f"{kind}.png"}
+        if kind in {"before", "after"}:
+            allowed_names.add("screenshot.png")
         if (
             resolved == targets_root
             or not resolved.is_relative_to(targets_root)
-            or resolved.name != f"{kind}.png"
+            or resolved.name not in allowed_names
             or not resolved.is_file()
         ):
             raise HTTPException(
@@ -1101,10 +1174,8 @@ def create_site_router(
             )
 
         if page.monitor_target_id:
-            async with runtime.service._get_target_lock(page.monitor_target_id):
-                deleted = runtime.storage.delete_discovered_page(page_id)
-        else:
-            deleted = runtime.storage.delete_discovered_page(page_id)
+            runtime.service.invalidate_inflight(target_ids=[page.monitor_target_id])
+        deleted = await asyncio.to_thread(runtime.storage.delete_discovered_page, page_id)
 
         if deleted is None:
             raise HTTPException(
@@ -1168,6 +1239,45 @@ def create_site_router(
             deleted_evidence=counts["deleted_evidence"],
             deleted_artifact_dirs=counts["deleted_artifact_dirs"],
             capture_db_preserved=True,
+        )
+
+    @site_router.post(
+        "/api/database/clear",
+        response_model=DatabaseClearResponse,
+        tags=["dashboard"],
+    )
+    async def clear_database_endpoint(
+        payload: DatabaseClearRequest | None = Body(default=None),
+    ) -> DatabaseClearResponse:
+        """Transactionally clear all monitoring records, scan history, baselines, and stored artifacts."""
+        if payload is None or not payload.confirm:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Explicit confirmation (confirm=true) is required to clear the database.",
+            )
+
+        counts = await _run_coordinated_mutation(
+            site_id=None,
+            target_ids=None,
+            fn=lambda: runtime.storage.clear_monitoring_data(
+                site_id=None,
+                delete_registered_sites=True,
+            ),
+        )
+        return DatabaseClearResponse(
+            status="cleared",
+            deleted_sites=counts.get("deleted_sites", 0),
+            deleted_pages=counts.get("deleted_pages", 0),
+            deleted_targets=counts.get("deleted_targets", 0),
+            deleted_snapshots=counts.get("deleted_snapshots", 0),
+            deleted_versions=counts.get("deleted_versions", 0),
+            deleted_checks=counts.get("deleted_checks", 0),
+            deleted_events=counts.get("deleted_events", 0),
+            deleted_evidence=counts.get("deleted_evidence", 0),
+            deleted_scans=counts.get("deleted_scans", 0),
+            deleted_scan_pages=counts.get("deleted_scan_pages", 0),
+            deleted_artifact_dirs=counts.get("deleted_artifact_dirs", 0),
+            database_preserved=True,
         )
 
     @site_router.post(
@@ -1282,6 +1392,229 @@ def create_site_router(
         )
         return FileResponse(resolved, media_type="image/png", headers=headers)
 
+    def _build_snapshot_comparison_dict(
+        prev_snap: PageSnapshotRecord,
+        curr_snap: PageSnapshotRecord,
+    ) -> dict[str, Any]:
+        merkle_diff = compare_merkle_hashes(prev_snap, curr_snap)
+        entity_changes = compare_structured_entities(prev_snap, curr_snap)
+        layout_diff = detect_layout_changes(
+            prev_snap,
+            curr_snap,
+            position_threshold_px=runtime.settings.layout_position_threshold_px,
+            size_threshold_px=runtime.settings.layout_size_threshold_px,
+            major_shift_ratio=runtime.settings.layout_major_shift_ratio,
+        )
+        visual_resource_diff = compare_visual_resources_and_styles(prev_snap, curr_snap)
+        api_diff = compare_api_snapshots(prev_snap, curr_snap)
+
+        prev_dom_text = ""
+        curr_dom_text = ""
+        try:
+            prev_dom_text = str(runtime.storage.load_normalized_dom(prev_snap).get("normalized_dom") or "")
+        except OSError:
+            prev_dom_text = ""
+        try:
+            curr_dom_text = str(runtime.storage.load_normalized_dom(curr_snap).get("normalized_dom") or "")
+        except OSError:
+            curr_dom_text = ""
+
+        unified = list(
+            difflib.unified_diff(
+                prev_dom_text.splitlines(),
+                curr_dom_text.splitlines(),
+                fromfile=f"snapshot_v{prev_snap.version_number}",
+                tofile=f"snapshot_v{curr_snap.version_number}",
+                lineterm="",
+                n=2,
+            )
+        )[:300]
+
+        elem_diff = merkle_diff.get("element_diff") or {}
+        added_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("added_elements", [])[:40]],
+            *[{"source": "layout", **x} for x in layout_diff.get("added_elements", [])[:40]],
+        ]
+        removed_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("removed_elements", [])[:40]],
+            *[{"source": "layout", **x} for x in layout_diff.get("removed_elements", [])[:40]],
+        ]
+        modified_elems: list[dict[str, Any]] = [
+            *[{"source": "dom_element", **x} for x in elem_diff.get("modified_elements", [])[:40]],
+        ]
+        return {
+            "previous_snapshot_id": prev_snap.snapshot_id,
+            "current_snapshot_id": curr_snap.snapshot_id,
+            "previous_version_number": prev_snap.version_number,
+            "current_version_number": curr_snap.version_number,
+            "previous_captured_at": prev_snap.captured_at,
+            "current_captured_at": curr_snap.captured_at,
+            "previous_page_hash": prev_snap.page_hash,
+            "current_page_hash": curr_snap.page_hash,
+            "previous_components": prev_snap.components,
+            "current_components": curr_snap.components,
+            "added_sections": list(merkle_diff.get("added_sections", [])),
+            "removed_sections": list(merkle_diff.get("removed_sections", [])),
+            "changed_sections": list(merkle_diff.get("changed_sections", [])),
+            "added_elements": added_elems,
+            "removed_elements": removed_elems,
+            "modified_elements": modified_elems,
+            "entity_changes": entity_changes,
+            "layout_diff": layout_diff,
+            "visual_resource_diff": visual_resource_diff,
+            "api_diff": api_diff,
+            "previous_dom_snippet": prev_dom_text[:12000],
+            "current_dom_snippet": curr_dom_text[:12000],
+            "unified_dom_diff": unified,
+        }
+
+    @site_router.get(
+        "/api/pages/{page_id}/snapshots/compare",
+        response_model=SnapshotComparisonResponse,
+        tags=["dom-snapshots"],
+    )
+    async def compare_page_snapshots_endpoint(
+        page_id: str,
+        from_snapshot_id: str = Query(...),
+        to_snapshot_id: str = Query(...),
+    ) -> SnapshotComparisonResponse:
+        """Compare any two historical snapshot versions belonging to a page."""
+        _validate_safe_id(page_id, "page_id")
+        _validate_safe_id(from_snapshot_id, "from_snapshot_id")
+        _validate_safe_id(to_snapshot_id, "to_snapshot_id")
+        resolved = runtime.storage.resolve_page_or_target(page_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page '{page_id}' not found.",
+            )
+        _, resolved_page_id, resolved_target_id = resolved
+        prev_snap = runtime.storage.get_page_snapshot_by_id(from_snapshot_id)
+        curr_snap = runtime.storage.get_page_snapshot_by_id(to_snapshot_id)
+        for snap, sid in ((prev_snap, from_snapshot_id), (curr_snap, to_snapshot_id)):
+            if snap is None or (
+                snap.page_id != resolved_page_id and snap.target_id != resolved_target_id
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Snapshot '{sid}' not found for page '{page_id}'.",
+                )
+        assert prev_snap is not None and curr_snap is not None
+        return SnapshotComparisonResponse(
+            page_id=resolved_page_id,
+            **_build_snapshot_comparison_dict(prev_snap, curr_snap),
+        )
+
+    @site_router.post(
+        "/api/pages/{page_id}/snapshots/{snapshot_id}/restore",
+        response_model=BaselineRestoreResponse,
+        tags=["dom-snapshots"],
+    )
+    async def restore_page_baseline_endpoint(
+        page_id: str,
+        snapshot_id: str,
+    ) -> BaselineRestoreResponse:
+        """Restore a historical snapshot version as the active comparison baseline without deleting history."""
+        _validate_safe_id(page_id, "page_id")
+        _validate_safe_id(snapshot_id, "snapshot_id")
+        try:
+            restored, prev_active = runtime.storage.restore_page_baseline(page_id, snapshot_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        return BaselineRestoreResponse(
+            status="restored",
+            page_id=restored.page_id,
+            target_id=restored.target_id,
+            restored_snapshot_id=restored.snapshot_id,
+            restored_version_number=restored.version_number,
+            previous_active_version_number=prev_active,
+        )
+
+    @site_router.get(
+        "/api/scans",
+        response_model=ScanListResponse,
+        tags=["scans"],
+    )
+    async def list_scans_endpoint(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> ScanListResponse:
+        """List website scan runs newest first."""
+        scans = runtime.storage.list_scan_runs(limit=limit)
+        return ScanListResponse(total=len(scans), scans=scans)
+
+    @site_router.post(
+        "/api/scans",
+        response_model=ScanRunRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["scans"],
+    )
+    async def start_scan_endpoint(payload: ScanStartRequest) -> ScanRunRecord:
+        """Start a scan-based website crawl + change comparison workflow."""
+        try:
+            validated = validate_http_url(
+                payload.url,
+                allow_private=runtime.settings.allow_private_urls,
+            )
+            norm_url = normalize_http_url(validated) or validated
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+        existing_site = runtime.storage.get_site_by_base_url(norm_url)
+        baseline_desc = (
+            "Previous successful capture" if existing_site else "Initial baseline created"
+        )
+        scan = runtime.storage.create_scan_run(
+            url=norm_url,
+            max_pages=payload.max_pages,
+            compare_against="previous_scan",
+            include_summary=payload.include_summary,
+            include_screenshots=payload.include_screenshots,
+            site_id=existing_site.site_id if existing_site else None,
+            baseline_description=baseline_desc,
+        )
+        task = asyncio.create_task(runtime.service.run_site_scan(scan.scan_id))
+        runtime._discovery_tasks.add(task)
+        task.add_done_callback(runtime._discovery_tasks.discard)
+        return scan
+
+    @site_router.get(
+        "/api/scans/{scan_id}",
+        response_model=ScanDetailResponse,
+        tags=["scans"],
+    )
+    async def get_scan_detail_endpoint(scan_id: str) -> ScanDetailResponse:
+        """Fetch a scan run summary and all scanned page comparison results."""
+        _validate_safe_id(scan_id, "scan_id")
+        scan = runtime.storage.get_scan_run(scan_id)
+        if scan is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Scan '{scan_id}' not found.",
+            )
+        pages = runtime.storage.list_scan_page_results(scan_id)
+        return ScanDetailResponse(scan=scan, pages=pages)
+
+    @site_router.delete(
+        "/api/scans/{scan_id}",
+        tags=["scans"],
+    )
+    async def delete_scan_history_endpoint(scan_id: str) -> dict[str, Any]:
+        """Remove a scan entry from Scan History without deleting snapshots or site history."""
+        _validate_safe_id(scan_id, "scan_id")
+        deleted = runtime.storage.delete_scan_run(scan_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Scan '{scan_id}' not found.",
+            )
+        return {"status": "deleted", "scan_id": scan_id}
+
     @site_router.get(
         "/api/events/{event_id}/comparison",
         response_model=EventComparisonResponse,
@@ -1303,77 +1636,9 @@ def create_site_router(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="One or both snapshots referenced by this change event no longer exist.",
             )
-
-        merkle_diff = compare_merkle_hashes(prev_snap, curr_snap)
-        entity_changes = compare_structured_entities(prev_snap, curr_snap)
-        layout_diff = detect_layout_changes(
-            prev_snap,
-            curr_snap,
-            position_threshold_px=runtime.settings.layout_position_threshold_px,
-            size_threshold_px=runtime.settings.layout_size_threshold_px,
-            major_shift_ratio=runtime.settings.layout_major_shift_ratio,
-        )
-
-        prev_dom_text = ""
-        curr_dom_text = ""
-        try:
-            prev_dom_text = str(runtime.storage.load_normalized_dom(prev_snap).get("normalized_dom") or "")
-        except OSError:
-            prev_dom_text = ""
-        try:
-            curr_dom_text = str(runtime.storage.load_normalized_dom(curr_snap).get("normalized_dom") or "")
-        except OSError:
-            curr_dom_text = ""
-
-        prev_lines = prev_dom_text.splitlines()
-        curr_lines = curr_dom_text.splitlines()
-        unified = list(
-            difflib.unified_diff(
-                prev_lines,
-                curr_lines,
-                fromfile=f"snapshot_v{prev_snap.version_number}",
-                tofile=f"snapshot_v{curr_snap.version_number}",
-                lineterm="",
-                n=2,
-            )
-        )[:300]
-
-        elem_diff = merkle_diff.get("element_diff") or {}
-        added_elems: list[dict[str, Any]] = [
-            *[{"source": "dom_element", **x} for x in elem_diff.get("added_elements", [])[:40]],
-            *[{"source": "layout", **x} for x in layout_diff.get("added_elements", [])[:40]],
-        ]
-        removed_elems: list[dict[str, Any]] = [
-            *[{"source": "dom_element", **x} for x in elem_diff.get("removed_elements", [])[:40]],
-            *[{"source": "layout", **x} for x in layout_diff.get("removed_elements", [])[:40]],
-        ]
-        modified_elems: list[dict[str, Any]] = [
-            *[{"source": "dom_element", **x} for x in elem_diff.get("modified_elements", [])[:40]],
-        ]
-
         return EventComparisonResponse(
             event=event,
-            previous_snapshot_id=prev_snap.snapshot_id,
-            current_snapshot_id=curr_snap.snapshot_id,
-            previous_version_number=prev_snap.version_number,
-            current_version_number=curr_snap.version_number,
-            previous_captured_at=prev_snap.captured_at,
-            current_captured_at=curr_snap.captured_at,
-            previous_page_hash=prev_snap.page_hash,
-            current_page_hash=curr_snap.page_hash,
-            previous_components=prev_snap.components,
-            current_components=curr_snap.components,
-            added_sections=list(merkle_diff.get("added_sections", [])),
-            removed_sections=list(merkle_diff.get("removed_sections", [])),
-            changed_sections=list(merkle_diff.get("changed_sections", [])),
-            added_elements=added_elems,
-            removed_elements=removed_elems,
-            modified_elements=modified_elems,
-            entity_changes=entity_changes,
-            layout_diff=layout_diff,
-            previous_dom_snippet=prev_dom_text[:12000],
-            current_dom_snippet=curr_dom_text[:12000],
-            unified_dom_diff=unified,
+            **_build_snapshot_comparison_dict(prev_snap, curr_snap),
         )
 
     return site_router

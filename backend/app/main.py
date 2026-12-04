@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -444,31 +445,35 @@ async def clear_executions_endpoint(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, int | str]:
     """Clear all non-active execution records and their storage folders, preserving running captures."""
-    init_db(settings.database_path)
-    deleted, active_records = clear_executions(settings.database_path)
-    active_ids = {rec.execution_id for rec in active_records}
+    def _clear_sync() -> tuple[int, list[Any]]:
+        init_db(settings.database_path)
+        deleted_count, active = clear_executions(settings.database_path)
+        active_set = {rec.execution_id for rec in active}
 
-    if settings.storage_dir.is_dir():
-        db_name = settings.database_path.name
-        protected_files = {db_name, f"{db_name}-wal", f"{db_name}-shm"}
-        storage_root = settings.storage_dir.resolve()
+        if settings.storage_dir.is_dir():
+            db_name = settings.database_path.name
+            protected_files = {db_name, f"{db_name}-wal", f"{db_name}-shm"}
+            storage_root = settings.storage_dir.resolve()
 
-        for entry in list(storage_root.iterdir()):
-            if entry.name in protected_files:
-                continue
-            if entry.is_file():
-                entry.unlink(missing_ok=True)
-                continue
-            if entry.is_dir():
-                if entry.name in active_ids:
+            for entry in list(storage_root.iterdir()):
+                if entry.name in protected_files:
                     continue
-                for child in list(entry.iterdir()):
-                    if child.is_dir() and child.name not in active_ids:
-                        shutil.rmtree(child, ignore_errors=True)
-                    elif child.is_file():
-                        child.unlink(missing_ok=True)
-                if not any(entry.iterdir()):
-                    entry.rmdir()
+                if entry.is_file():
+                    entry.unlink(missing_ok=True)
+                    continue
+                if entry.is_dir():
+                    if entry.name in active_set:
+                        continue
+                    for child in list(entry.iterdir()):
+                        if child.is_dir() and child.name not in active_set:
+                            shutil.rmtree(child, ignore_errors=True)
+                        elif child.is_file():
+                            child.unlink(missing_ok=True)
+                    if not any(entry.iterdir()):
+                        entry.rmdir()
+        return deleted_count, active
+
+    deleted, active_records = await asyncio.to_thread(_clear_sync)
 
     if active_records:
         return {

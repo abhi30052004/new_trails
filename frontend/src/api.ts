@@ -411,6 +411,14 @@ export function clearMonitoringData(
   });
 }
 
+export function clearDatabase(): Promise<import("./types").DatabaseClearResponse> {
+  return requestMonitorJson<import("./types").DatabaseClearResponse>("/api/database/clear", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+}
+
 export function capturePageSnapshot(
   pageId: string
 ): Promise<import("./types").ManualSnapshotCaptureResponse> {
@@ -431,4 +439,65 @@ export function fetchEventComparison(
   return requestMonitorJson<import("./types").EventComparisonResponse>(
     `/api/events/${encodeURIComponent(eventId)}/comparison`
   );
+}
+
+export function comparePageSnapshots(
+  pageId: string,
+  fromSnapshotId: string,
+  toSnapshotId: string
+): Promise<import("./types").SnapshotComparisonResponse> {
+  const qs = new URLSearchParams({
+    from_snapshot_id: fromSnapshotId,
+    to_snapshot_id: toSnapshotId,
+  });
+  return requestMonitorJson<import("./types").SnapshotComparisonResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/snapshots/compare?${qs.toString()}`
+  );
+}
+
+export function restorePageBaseline(
+  pageId: string,
+  snapshotId: string
+): Promise<import("./types").BaselineRestoreResponse> {
+  return requestMonitorJson<import("./types").BaselineRestoreResponse>(
+    `/api/pages/${encodeURIComponent(pageId)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+    { method: "POST" }
+  );
+}
+
+export function fetchScans(limit = 50): Promise<import("./types").ScanListResponse> {
+  return requestMonitorJson<import("./types").ScanListResponse>(`/api/scans?limit=${limit}`);
+}
+
+export function startScan(
+  payload: import("./types").ScanStartPayload
+): Promise<import("./types").ScanRunRecord> {
+  return requestMonitorJson<import("./types").ScanRunRecord>("/api/scans", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchScanDetail(
+  scanId: string
+): Promise<import("./types").ScanDetailResponse> {
+  return requestMonitorJson<import("./types").ScanDetailResponse>(
+    `/api/scans/${encodeURIComponent(scanId)}`
+  );
+}
+
+export function deleteScanHistoryEntry(
+  scanId: string
+): Promise<{ status: string; scan_id: string }> {
+  return requestMonitorJson<{ status: string; scan_id: string }>(
+    `/api/scans/${encodeURIComponent(scanId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function resolveMonitorAssetUrl(path: string | null | undefined): string | null {
+  if (!path) return null;
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  return `${MONITOR_API_BASE}${path.startsWith("/") ? "" : "/"}${path}`;
 }
