@@ -57,8 +57,12 @@ TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
 )
 
 
-def normalize_http_url(raw_url: str | None) -> str | None:
-    """Normalize an HTTP/HTTPS URL: drop fragments, strip tracking params, normalize trailing slashes."""
+def normalize_http_url(
+    raw_url: str | None,
+    *,
+    query_param_rules: dict[str, object] | None = None,
+) -> str | None:
+    """Normalize an HTTP/HTTPS URL: drop fragments, normalize host/ports/slashes, and apply query rules."""
     if not raw_url:
         return None
     cleaned = raw_url.strip()
@@ -74,17 +78,46 @@ def normalize_http_url(raw_url: str | None) -> str | None:
     path = parsed.path or "/"
     if len(path) > 1:
         path = path.rstrip("/") or "/"
-    filtered_qs = [
-        (k, v)
-        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-        if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
-    ]
+
+    rules = query_param_rules or {}
+    mode = str(rules.get("mode") or "default").lower()
+    rule_params = {str(p).strip().lower() for p in (rules.get("params") or []) if str(p).strip()}
+    raw_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+
+    if mode == "strip_all":
+        filtered_qs: list[tuple[str, str]] = []
+    elif mode == "keep_all":
+        filtered_qs = list(raw_pairs)
+    elif mode == "allowlist":
+        filtered_qs = [(k, v) for k, v in raw_pairs if k.lower() in rule_params]
+    elif mode == "denylist":
+        filtered_qs = [
+            (k, v)
+            for k, v in raw_pairs
+            if k.lower() not in rule_params
+            and k.lower() not in TRACKING_QUERY_PARAMS
+            and not k.lower().startswith("utm_")
+        ]
+    else:
+        filtered_qs = [
+            (k, v)
+            for k, v in raw_pairs
+            if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+        ]
     return urlunparse((scheme, netloc, path, "", urlencode(sorted(filtered_qs)), ""))
 
 
-def is_same_site(host_a: str, host_b: str) -> bool:
-    """Treat 'www.example.com' and 'example.com' as the same domain."""
-    return host_a.lower().removeprefix("www.") == host_b.lower().removeprefix("www.")
+def is_same_site(host_a: str, host_b: str, *, allow_subdomains: bool = False) -> bool:
+    """Compare hostnames: treat www/apex as same site, and optionally allow subdomains."""
+    a = host_a.lower().removeprefix("www.")
+    b = host_b.lower().removeprefix("www.")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if allow_subdomains:
+        return a.endswith(f".{b}") or b.endswith(f".{a}")
+    return False
 
 
 def sanitize_domain(raw_url: str) -> str:

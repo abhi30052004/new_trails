@@ -365,12 +365,59 @@ export interface MonitorDeleteResponse {
 
 export type SiteStatus = "registered" | "discovering" | "completed" | "failed";
 export type PageDiscoveryStatus = "discovered" | "failed";
+export type MonitoringScope = "same_domain" | "include_subdomains" | "path_prefix";
+export type PageCategory =
+  | "Homepage"
+  | "Category Page"
+  | "Product Page"
+  | "Search Page"
+  | "Content Page"
+  | "Blog Page"
+  | "Landing Page"
+  | "Other / Unknown";
+export type DiscoverySource =
+  | "seed"
+  | "sitemap"
+  | "robots_sitemap"
+  | "internal_link"
+  | "dynamic_js"
+  | "pagination"
+  | "api_discovery";
+export type PageMonitoringStatus =
+  | "discovered"
+  | "pending"
+  | "monitored"
+  | "failed"
+  | "disabled";
+export type QueueJobStatus = "pending" | "running" | "completed" | "failed";
+export type ScanOutcomeStatus = "initial_baseline" | "changed" | "no_changes" | "failed";
+
+export interface QueryParamRules {
+  mode?: "default" | "keep_all" | "strip_all" | "allowlist" | "denylist";
+  params?: string[];
+}
 
 export interface SiteRegisterPayload {
   url: string;
   name?: string;
   max_pages?: number;
   monitor_interval_seconds?: number;
+  sitemap_url?: string | null;
+  crawl_depth?: number;
+  monitoring_scope?: MonitoringScope;
+  query_param_rules?: QueryParamRules;
+  discover_api_endpoints?: boolean;
+}
+
+export interface SiteConfigUpdatePayload {
+  name?: string;
+  max_pages?: number;
+  monitor_interval_seconds?: number;
+  sitemap_url?: string | null;
+  crawl_depth?: number;
+  monitoring_scope?: MonitoringScope;
+  query_param_rules?: QueryParamRules;
+  discover_api_endpoints?: boolean;
 }
 
 export interface RegisteredSite {
@@ -382,6 +429,18 @@ export interface RegisteredSite {
   max_pages: number;
   monitor_interval_seconds: number;
   allow_private_urls: boolean | null;
+  sitemap_url?: string | null;
+  crawl_depth: number;
+  monitoring_scope: MonitoringScope;
+  query_param_rules?: QueryParamRules;
+  discover_api_endpoints: boolean;
+  api_endpoints?: Array<{
+    url: string;
+    method?: string;
+    status?: number;
+    content_type?: string;
+    discovered_on?: string;
+  }>;
   pages_discovered: number;
   pages_failed: number;
   pages_monitored: number;
@@ -421,13 +480,20 @@ export interface DiscoveredPageRecord {
   page_id: string;
   site_id: string;
   url: string;
+  original_url?: string | null;
+  canonical_url?: string | null;
   title: string;
   crawl_depth: number;
+  page_category?: PageCategory;
+  discovery_source?: DiscoverySource;
+  monitoring_status?: PageMonitoringStatus;
   priority?: PagePriority;
   discovery_status: PageDiscoveryStatus;
   http_status: number | null;
   error_details: string | null;
   monitor_target_id: string | null;
+  last_successful_scan_at?: string | null;
+  last_scan_error?: string | null;
   discovered_at: string;
   updated_at: string;
 }
@@ -444,8 +510,13 @@ export interface PageOverviewRecord {
   site_name: string;
   site_base_url: string;
   url: string;
+  original_url?: string | null;
+  canonical_url?: string | null;
   title: string;
   crawl_depth: number;
+  page_category?: PageCategory;
+  discovery_source?: DiscoverySource;
+  monitoring_status?: PageMonitoringStatus;
   priority?: PagePriority;
   discovery_status: PageDiscoveryStatus;
   http_status: number | null;
@@ -454,6 +525,8 @@ export interface PageOverviewRecord {
   monitoring_enabled: boolean;
   interval_seconds: number | null;
   last_checked_at: string | null;
+  last_successful_scan_at?: string | null;
+  last_scan_error?: string | null;
   next_run_at: string | null;
   last_check_status: MonitorCheckStatus | null;
   last_execution_status?: ExecutionLifecycleStatus | null;
@@ -799,6 +872,10 @@ export interface ScanStartPayload {
   compare_against?: ScanCompareMode;
   include_summary?: boolean;
   include_screenshots?: boolean;
+  sitemap_url?: string | null;
+  crawl_depth?: number;
+  monitoring_scope?: MonitoringScope;
+  discover_api_endpoints?: boolean;
 }
 
 export interface ScanRunRecord {
@@ -811,9 +888,15 @@ export interface ScanRunRecord {
   include_summary: boolean;
   include_screenshots: boolean;
   status: ScanRunStatus;
+  scan_status?: ScanOutcomeStatus | null;
+  is_baseline?: boolean;
+  previous_scan_id?: string | null;
+  previous_scan_number?: number | null;
+  baseline_scan_id?: string | null;
   baseline_description: string;
   pages_scanned: number;
   changed_count: number;
+  change_count?: number;
   unchanged_count: number;
   failed_count: number;
   started_at: string;
@@ -823,6 +906,35 @@ export interface ScanRunRecord {
   error_details: string | null;
 }
 
+export interface ScanQueueJobRecord {
+  job_id: string;
+  site_id: string;
+  page_id: string | null;
+  scan_id: string | null;
+  url: string;
+  job_type: string;
+  status: QueueJobStatus;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  scheduled_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  last_error: string | null;
+  worker_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScanQueueSummaryResponse {
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  retrying: number;
+  jobs: ScanQueueJobRecord[];
+}
+
 export interface ScanPageChangeDetail {
   category: string;
   what: string;
@@ -830,6 +942,10 @@ export interface ScanPageChangeDetail {
   previous_value?: unknown;
   current_value?: unknown;
   kind?: string;
+  page_url?: string;
+  detection_method?: string;
+  timestamp?: string | null;
+  evidence_reference?: string | null;
 }
 
 export interface ScanPageResultRecord {

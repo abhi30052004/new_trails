@@ -12,18 +12,25 @@ import threading
 import time
 import traceback
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-from PIL import Image
+import httpx
+from PIL import Image, ImageChops
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from app.browser import BrowserSession, dismiss_popups, navigate_to_url
+from app.browser import (
+    BrowserSession,
+    click_load_more_buttons,
+    dismiss_popups,
+    navigate_to_url,
+)
 from app.capture import SKIPPED_LINK_EXTENSIONS, scroll_and_wait
 from app.config import is_same_site, normalize_http_url, validate_http_url
 from app.journey_engine import JourneyBlockedError, assert_safe_page_state
@@ -56,14 +63,18 @@ from .storage import (
     ChangedRegion,
     ChangeEvidenceRecord,
     ChangeEventRecord,
+    DiscoverySource,
     FingerprintSet,
     MonitorCheckRecord,
     MonitorSettings,
     MonitorStorage,
     MonitorTarget,
     MonitorTargetConfig,
+    MonitoringScope,
+    PageCategory,
     PagePriority,
     PageSnapshotRecord,
+    ScanOutcomeStatus,
     ScanPageResultRecord,
     ScanRunRecord,
     SemanticChange,
@@ -115,6 +126,7 @@ LIVE_ELEMENTS_JS = """
     const limit = Math.min(nodes.length, 400);
     for (let i = 0; i < limit; i++) {
         const el = nodes[i];
+        if (isNoiseNode(el)) continue;
         const rect = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
         const visible = rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0;
@@ -154,10 +166,11 @@ LIVE_ELEMENTS_JS = """
 LIVE_STYLES_JS = """
 () => {
     const out = [];
+    const isVolatileId = (id) => !id || /^(react-aria-\\d+|:r[0-9a-z]+:|radix-[:a-z0-9-]+|headlessui-[a-z0-9-]+|mui-\\d+|select2-[a-z0-9_-]+|ember\\d+|ng-tns-c\\d+-\\d+|uid-\\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\\d{6,})$/i.test(id.trim());
     const buildSel = (el) => {
         const testId = el.getAttribute('data-testid');
         if (testId) return `${el.tagName.toLowerCase()}[data-testid="${testId}"]`;
-        if (el.id && !/^(react-aria-|:r[0-9a-z]+:|ember\\d+|[0-9a-f]{8}-)/i.test(el.id)) {
+        if (!isVolatileId(el.id)) {
             return `#${el.id}`;
         }
         const tag = el.tagName.toLowerCase();
@@ -165,10 +178,15 @@ LIVE_STYLES_JS = """
             .split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
         return cls ? `${tag}.${cls}` : tag;
     };
+    const isNoiseNode = (el) => {
+        if (el.getAttribute('aria-busy') === 'true') return true;
+        if (el.matches('.ad-banner, .ad-slot, .ad-container, .ad-unit, .adsbygoogle, .skeleton-loader, .loading-placeholder, [data-timestamp], [data-ad-client], [data-ad-slot]')) return true;
+        return Boolean(el.closest('[aria-busy="true"], .ad-banner, .ad-slot, .ad-container, .ad-unit, .adsbygoogle, .skeleton-loader, .loading-placeholder'));
+    };
     const nodes = document.querySelectorAll(
-        'body, header, nav, main, footer, section, article, aside, h1, h2, h3, p, button, a[href], img, div[class], span[class], label, input, [id], [style], [class*="hero" i], [class*="banner" i], [class*="card" i], [class*="box" i], [class*="panel" i], [class*="btn" i], [class*="product" i], [class*="price" i]'
+        'body, header, nav, main, footer, section, article, aside, h1, h2, h3, h4, h5, h6, p, button, a[href], img, svg, canvas, div[class], div[id], div[style], span[class], span[id], span[style], label, input, [id], [style], [class*="hero" i], [class*="banner" i], [class*="card" i], [class*="box" i], [class*="panel" i], [class*="btn" i], [class*="product" i], [class*="price" i]'
     );
-    const limit = Math.min(nodes.length, 220);
+    const limit = Math.min(nodes.length, 350);
     const selCounts = {};
     let cssSig = '';
     try {
@@ -177,7 +195,7 @@ LIVE_STYLES_JS = """
             try {
                 const rules = sheet.cssRules;
                 if (!rules) continue;
-                const rLimit = Math.min(rules.length, 250);
+                const rLimit = Math.min(rules.length, 5000);
                 for (let j = 0; j < rLimit; j++) {
                     chunks.push(rules[j].cssText);
                 }
@@ -195,28 +213,48 @@ LIVE_STYLES_JS = """
     } catch (_) {}
     for (let i = 0; i < limit; i++) {
         const el = nodes[i];
+        if (isNoiseNode(el)) continue;
         const st = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
         const tag = el.tagName.toLowerCase();
         const baseSel = buildSel(el);
         selCounts[baseSel] = (selCounts[baseSel] || 0) + 1;
         const uniqueSel = selCounts[baseSel] === 1 ? baseSel : `${baseSel}::nth(${selCounts[baseSel]})`;
-        const bw = parseFloat(st.borderTopWidth || st.borderWidth || '0');
+        const bw = Math.max(
+            parseFloat(st.borderTopWidth || '0') || 0,
+            parseFloat(st.borderRightWidth || '0') || 0,
+            parseFloat(st.borderBottomWidth || '0') || 0,
+            parseFloat(st.borderLeftWidth || '0') || 0,
+            parseFloat(st.borderWidth || '0') || 0
+        );
+        const activeBorderColor = bw > 0
+            ? (st.borderTopColor || st.borderLeftColor || st.borderColor || '')
+            : '';
         out.push({
             tag: tag,
             selector: uniqueSel,
             color: st.color || '',
             backgroundColor: st.backgroundColor || '',
-            borderColor: bw > 0 ? (st.borderTopColor || st.borderColor || '') : '',
+            borderColor: activeBorderColor,
+            borderWidth: `${bw}px`,
+            borderRadius: st.borderRadius || '',
+            boxShadow: st.boxShadow || '',
             backgroundImage: st.backgroundImage || '',
             fontFamily: st.fontFamily || '',
             fontSize: st.fontSize || '',
             fontWeight: st.fontWeight || '',
+            textAlign: st.textAlign || '',
             padding: st.padding || '',
             margin: st.margin || '',
             width: `${Math.round(rect.width)}px`,
             height: `${Math.round(rect.height)}px`,
+            position: st.position || '',
             display: st.display || '',
+            flexDirection: st.flexDirection || '',
+            justifyContent: st.justifyContent || '',
+            alignItems: st.alignItems || '',
+            gap: st.gap || '',
+            gridTemplateColumns: st.gridTemplateColumns || '',
             visibility: st.visibility || '',
             opacity: st.opacity || '',
             imgDimensions: tag === 'img' ? `${el.naturalWidth || 0}x${el.naturalHeight || 0} (${Math.round(rect.width)}x${Math.round(rect.height)})` : '',
@@ -246,6 +284,7 @@ class CapturedPageState:
     has_overlay_or_fixed_state: bool = False
     live_styles: list[dict[str, Any]] = field(default_factory=list)
     api_responses: list[dict[str, Any]] = field(default_factory=list)
+    noise_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
 _IGNORED_API_PATH_HINTS: tuple[str, ...] = (
@@ -285,18 +324,31 @@ CaptureCallback = Callable[
 
 
 async def _disable_page_animations(page: Page) -> None:
-    """Disable CSS transitions/animations and pause Web Animations where practical."""
+    """Disable CSS transitions/animations, finish active Web Animations, and let styles settle."""
     with suppress(Exception):
         await page.add_style_tag(content=DISABLE_ANIMATIONS_CSS)
     with suppress(Exception):
         await page.evaluate(
             """
-            () => {
+            async () => {
                 if (typeof document.getAnimations === 'function') {
                     for (const anim of document.getAnimations()) {
-                        try { anim.pause(); } catch (_) {}
+                        try {
+                            anim.finish();
+                        } catch (_) {
+                            try { anim.pause(); } catch (__) {}
+                        }
                     }
                 }
+                if (document.fonts && document.fonts.ready) {
+                    await Promise.race([
+                        document.fonts.ready,
+                        new Promise((resolve) => setTimeout(resolve, 400)),
+                    ]);
+                }
+                await new Promise((resolve) =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve))
+                );
             }
             """
         )
@@ -319,6 +371,32 @@ async def _read_page_state(
     live_styles: list[dict[str, Any]] = []
     with suppress(Exception):
         live_styles = await page.evaluate(LIVE_STYLES_JS)
+    noise_boxes: list[tuple[int, int, int, int]] = []
+    with suppress(Exception):
+        raw_noise_boxes = await page.evaluate(
+            """
+            () => {
+                const boxes = [];
+                const sel = '[aria-busy="true"], .skeleton-loader, .loading-placeholder, .ad-slot, .ad-banner, .ad-container, .ad-unit, .adsbygoogle, ins.adsbygoogle, [data-timestamp], [data-ad-client], [data-ad-slot]';
+                for (const el of document.querySelectorAll(sel)) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    boxes.push([
+                        Math.max(0, Math.round(rect.left + window.scrollX)),
+                        Math.max(0, Math.round(rect.top + window.scrollY)),
+                        Math.round(rect.width),
+                        Math.round(rect.height),
+                    ]);
+                }
+                return boxes;
+            }
+            """
+        )
+        noise_boxes = [
+            (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+            for b in (raw_noise_boxes or [])
+            if isinstance(b, (list, tuple)) and len(b) == 4
+        ]
     has_overlay = False
     with suppress(Exception):
         has_overlay = bool(
@@ -368,6 +446,7 @@ async def _read_page_state(
         viewport_screenshot_bytes=viewport_bytes,
         has_overlay_or_fixed_state=has_overlay,
         live_styles=live_styles,
+        noise_boxes=noise_boxes,
     )
 
 
@@ -457,6 +536,25 @@ async def _capture_and_evaluate_with_playwright(
                     api_tasks.append(asyncio.create_task(_collect_public_json(resp)))
 
             page.on("response", _on_response)
+
+            if target.disable_animations:
+                css_literal = json.dumps(DISABLE_ANIMATIONS_CSS)
+                with suppress(Exception):
+                    await page.add_init_script(
+                        f"""
+                        (() => {{
+                            const inject = () => {{
+                                if (document.getElementById('__monitor_disable_anim')) return;
+                                const style = document.createElement('style');
+                                style.id = '__monitor_disable_anim';
+                                style.textContent = {css_literal};
+                                (document.head || document.documentElement).appendChild(style);
+                            }};
+                            if (document.documentElement) inject();
+                            else document.addEventListener('DOMContentLoaded', inject, {{ once: true }});
+                        }})();
+                        """
+                    )
 
             nav_response = await navigate_to_url(
                 page,
@@ -548,6 +646,20 @@ async def _capture_and_evaluate_with_playwright(
                                 major_shift_ratio=settings.layout_major_shift_ratio,
                             ).get("has_layout_changes")
                         )
+                if not dom_changed and not vp_visual_changed and not resources_changed and not layout_changed and baseline_png is not None:
+                    with suppress(Exception), Image.open(BytesIO(vp_bytes)) as vp_im, Image.open(BytesIO(baseline_png)) as base_im:
+                        crop_w = min(vp_im.width, base_im.width)
+                        crop_h = min(vp_im.height, base_im.height)
+                        if crop_w > 0 and crop_h > 0:
+                            thumb_a = base_im.crop((0, 0, crop_w, crop_h)).convert("RGB").resize((320, 200))
+                            thumb_b = vp_im.crop((0, 0, crop_w, crop_h)).convert("RGB").resize((320, 200))
+                            diff_rgb = ImageChops.difference(thumb_a, thumb_b)
+                            # Flag visual change if at least ~8 downsampled RGB pixels differ significantly (> 20)
+                            sig_px = sum(
+                                1 for r, g, b in diff_rgb.getdata() if max(r, g, b) > 20
+                            )
+                            if sig_px >= 8:
+                                vp_visual_changed = True
                 api_changed = curr_api_hash != (baseline_api_hash or "")
                 if not dom_changed and not vp_visual_changed and not resources_changed and not layout_changed:
                     # Page visually/structurally unchanged (and API-only changes skip screenshots).
@@ -597,15 +709,16 @@ async def _capture_and_evaluate_with_playwright(
                 if resources_changed:
                     tier1 = "visual_only"
                 elif force_visual_check and baseline_png is not None:
-                    ssim_chk, _, regions_chk, _ = analyze_visual_diff(
+                    ssim_chk, ratio_chk, regions_chk, _ = analyze_visual_diff(
                         baseline_png,
                         initial_state.screenshot_bytes,
                         settings=settings,
                         visual_elements=initial_snapshot.get("visual_elements"),
                         dom_only_visual_hint=True,
+                        ignore_regions=initial_state.noise_boxes,
                         ocr_fn=lambda _: (None, "skipped"),
                     )
-                    if ssim_chk < settings.ssim_threshold and regions_chk:
+                    if regions_chk or (ssim_chk < settings.ssim_threshold and ratio_chk > 0):
                         tier1 = "visual_only"
 
             if tier1 == "no_change" or not target.confirm_noise:
@@ -673,33 +786,108 @@ def _run_playwright_in_proactor(
     )
 
 
-async def _extract_normalized_internal_links(page: Page, base_host: str) -> list[str]:
-    """Extract normalized internal HTTP/HTTPS page URLs from the rendered DOM."""
+def _is_url_in_scope(
+    candidate_url: str,
+    base_url: str,
+    monitoring_scope: MonitoringScope = "same_domain",
+) -> bool:
+    """Check whether a candidate URL satisfies the site's configured monitoring scope."""
+    cand_parsed = urlparse(candidate_url)
+    base_parsed = urlparse(base_url)
+    cand_host = (cand_parsed.hostname or "").lower()
+    base_host = (base_parsed.hostname or "").lower()
+    if not cand_host or not base_host:
+        return False
+    allow_sub = monitoring_scope == "subdomains"
+    if not is_same_site(cand_host, base_host, allow_subdomains=allow_sub):
+        return False
+    if monitoring_scope == "path_prefix":
+        base_prefix = (base_parsed.path or "/").rstrip("/") or "/"
+        if base_prefix != "/":
+            cand_path = (cand_parsed.path or "/").rstrip("/") or "/"
+            return cand_path == base_prefix or cand_path.startswith(f"{base_prefix}/")
+    return True
+
+
+def _is_pagination_url(url: str) -> bool:
+    """Detect common pagination URL patterns like ?page=2, /page/2, or &p=2."""
+    parsed = urlparse(url)
+    if re.search(r"(?:^|/)(?:page|p)/\d+(?:/|$)", parsed.path or "", re.IGNORECASE):
+        return True
+    if re.search(r"(?:^|&)(?:page|pg|p|offset)=\d+(?:&|$)", parsed.query or "", re.IGNORECASE):
+        return True
+    return False
+
+
+async def _extract_discovery_links(
+    page: Page,
+    base_url: str,
+    *,
+    monitoring_scope: MonitoringScope = "same_domain",
+    query_param_rules: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str], str | None]:
+    """Extract normalized internal links, pagination links, and canonical URL from the rendered DOM."""
     try:
-        hrefs: list[str] = await page.evaluate(
+        payload: dict[str, Any] = await page.evaluate(
             """
-            () => Array.from(document.querySelectorAll('a[href]'))
-                .filter((a) => !a.hasAttribute('download'))
-                .map((a) => a.href)
+            () => {
+                const regular = Array.from(document.querySelectorAll('a[href]'))
+                    .filter((a) => !a.hasAttribute('download'))
+                    .map((a) => a.href);
+                const pagination = Array.from(
+                    document.querySelectorAll(
+                        'link[rel="next"][href], a[rel="next"][href], nav[aria-label*="pagination" i] a[href], [class*="pagination" i] a[href], a[aria-label*="next page" i][href]'
+                    )
+                ).map((el) => el.href);
+                const canonEl = document.querySelector('link[rel="canonical"][href]');
+                const canonical = canonEl ? canonEl.href : null;
+                return { regular, pagination, canonical };
+            }
             """
         )
     except Exception:
-        return []
+        return [], [], None
 
-    links: list[str] = []
-    seen: set[str] = set()
-    for href in hrefs:
-        normalized = normalize_http_url(href)
-        if not normalized or normalized in seen:
+    def _filter_links(raw_list: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for href in raw_list:
+            normalized = normalize_http_url(href, query_param_rules=query_param_rules)
+            if not normalized or normalized in seen:
+                continue
+            parsed = urlparse(normalized)
+            if parsed.path.lower().endswith(SKIPPED_LINK_EXTENSIONS):
+                continue
+            if not _is_url_in_scope(normalized, base_url, monitoring_scope):
+                continue
+            seen.add(normalized)
+            out.append(normalized)
+        return out
+
+    pagination_links = _filter_links(list(payload.get("pagination") or []))
+    pagination_set = set(pagination_links)
+    regular_links: list[str] = []
+    for link in _filter_links(list(payload.get("regular") or [])):
+        if link in pagination_set:
             continue
-        parsed = urlparse(normalized)
-        if parsed.path.lower().endswith(SKIPPED_LINK_EXTENSIONS):
-            continue
-        if not is_same_site(parsed.hostname or "", base_host):
-            continue
-        seen.add(normalized)
-        links.append(normalized)
-    return links
+        if _is_pagination_url(link):
+            if len(pagination_links) < 10 and link not in pagination_set:
+                pagination_links.append(link)
+                pagination_set.add(link)
+        else:
+            regular_links.append(link)
+
+    raw_canonical = payload.get("canonical")
+    canonical_norm: str | None = None
+    if isinstance(raw_canonical, str) and raw_canonical.strip():
+        cand_canon = normalize_http_url(
+            urljoin(page.url, raw_canonical.strip()),
+            query_param_rules=query_param_rules,
+        )
+        if cand_canon and _is_url_in_scope(cand_canon, base_url, monitoring_scope):
+            canonical_norm = cand_canon
+
+    return regular_links, pagination_links[:10], canonical_norm
 
 
 def _classify_navigation_error(
@@ -818,52 +1006,266 @@ def classify_page_priority(
     return "medium", _PRIORITY_RANK["medium"]
 
 
+_CATEGORY_SEARCH_RE = re.compile(
+    r"(?:^|/)(?:search|find|results)(?:[/?#._-]|$)|(?:^|&)(?:q|query|s|search|keyword)=",
+    re.IGNORECASE,
+)
+_CATEGORY_PRODUCT_RE = re.compile(
+    r"(?:^|/)(?:products?|items?|sku|dp|p|plan|package|device)/",
+    re.IGNORECASE,
+)
+_CATEGORY_LISTING_RE = re.compile(
+    r"(?:^|/)(?:categor(?:y|ies)|collections?|catalog|shop|store|deals|tariffs?|plans)(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+_CATEGORY_BLOG_RE = re.compile(
+    r"(?:^|/)(?:blog|news|articles?|posts?|journal|stories|20\d{2}/(?:0[1-9]|1[0-2]))(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+_CATEGORY_LANDING_RE = re.compile(
+    r"(?:^|/)(?:landing|promo|campaign|offers?|get-started|demo|pricing|features?|solutions?)(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+_CATEGORY_CONTENT_RE = re.compile(
+    r"(?:^|/)(?:about(?:-us)?|contact(?:-us)?|faqs?|help|support|docs?|guides?|privacy(?:-policy)?|terms(?:-of-(?:service|use))?|legal|careers?|jobs?|team)(?:[/?#._-]|$)",
+    re.IGNORECASE,
+)
+
+
+def classify_page_category(
+    url: str,
+    title: str = "",
+    *,
+    base_url: str = "",
+) -> PageCategory:
+    """Classify a discovered URL into one of the standard page inventory categories."""
+    parsed = urlparse(url)
+    path = (parsed.path or "/").rstrip("/") or "/"
+    base_path = (urlparse(base_url).path or "/").rstrip("/") or "/" if base_url else "/"
+    if path == "/" or (base_url and path == base_path and not parsed.query):
+        return "Homepage"
+
+    target_str = f"{path}?{parsed.query}" if parsed.query else path
+    if _CATEGORY_SEARCH_RE.search(target_str) or "search results" in title.lower():
+        return "Search Page"
+    if _CATEGORY_PRODUCT_RE.search(path):
+        return "Product Page"
+    if _CATEGORY_LISTING_RE.search(path) or _is_pagination_url(url):
+        return "Category Page"
+    if _CATEGORY_BLOG_RE.search(path):
+        return "Blog Page"
+    if _CATEGORY_LANDING_RE.search(path):
+        return "Landing Page"
+    if _CATEGORY_CONTENT_RE.search(path):
+        return "Content Page"
+    return "Other / Unknown"
+
+
+async def _fetch_text_ssrf_safe(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    allow_private_urls: bool,
+    max_bytes: int = 2_000_000,
+) -> str | None:
+    """Fetch XML/robots text with SSRF validation across up to 3 redirects."""
+    current = url
+    for _ in range(4):
+        try:
+            validate_http_url(current, allow_private=allow_private_urls)
+            resp = await client.get(current, follow_redirects=False)
+        except Exception:
+            return None
+        if 300 <= resp.status_code < 400:
+            loc = resp.headers.get("location")
+            if not loc:
+                return None
+            current = urljoin(current, loc)
+            continue
+        if resp.status_code != 200 or len(resp.content) > max_bytes:
+            return None
+        return resp.text
+    return None
+
+
+async def _discover_sitemap_urls(
+    base_url: str,
+    *,
+    configured_sitemap_url: str | None = None,
+    max_urls: int = 200,
+    allow_private_urls: bool = False,
+    monitoring_scope: MonitoringScope = "same_domain",
+    query_param_rules: dict[str, Any] | None = None,
+    auth_headers: dict[str, str] | None = None,
+) -> list[str]:
+    """Discover normalized internal page URLs from configured or standard sitemaps & robots.txt."""
+    parsed_base = urlparse(base_url)
+    root_origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    candidates: list[str] = []
+    if configured_sitemap_url:
+        candidates.append(configured_sitemap_url.strip())
+    candidates.extend([f"{root_origin}/sitemap.xml", f"{root_origin}/sitemap_index.xml"])
+
+    headers = {"User-Agent": "WebsiteChangeMonitor/1.0", **(auth_headers or {})}
+    discovered: list[str] = []
+    seen_pages: set[str] = set()
+    visited_sitemaps: set[str] = set()
+
+    async with httpx.AsyncClient(timeout=6.0, headers=headers) as client:
+        robots_txt = await _fetch_text_ssrf_safe(
+            client,
+            f"{root_origin}/robots.txt",
+            allow_private_urls=allow_private_urls,
+            max_bytes=256_000,
+        )
+        if robots_txt:
+            for line in robots_txt.splitlines():
+                if line.lower().startswith("sitemap:"):
+                    sm = line.split(":", 1)[1].strip()
+                    if sm and sm not in candidates:
+                        candidates.insert(1 if configured_sitemap_url else 0, sm)
+
+        queue = list(dict.fromkeys(candidates))
+        while queue and len(visited_sitemaps) < 10 and len(discovered) < max_urls:
+            sm_url = queue.pop(0)
+            if sm_url in visited_sitemaps:
+                continue
+            visited_sitemaps.add(sm_url)
+            xml_text = await _fetch_text_ssrf_safe(
+                client,
+                sm_url,
+                allow_private_urls=allow_private_urls,
+            )
+            if not xml_text or "<" not in xml_text:
+                continue
+            try:
+                root = ET.fromstring(xml_text)
+            except ET.ParseError:
+                continue
+
+            tag_name = root.tag.rsplit("}", 1)[-1].lower()
+            if tag_name == "sitemapindex":
+                for loc in root.iter():
+                    if loc.tag.rsplit("}", 1)[-1].lower() == "loc" and loc.text:
+                        child_sm = loc.text.strip()
+                        if child_sm and child_sm not in visited_sitemaps:
+                            queue.append(child_sm)
+            else:
+                for url_el in root.iter():
+                    if url_el.tag.rsplit("}", 1)[-1].lower() != "url":
+                        continue
+                    loc_el = next(
+                        (
+                            ch
+                            for ch in url_el
+                            if ch.tag.rsplit("}", 1)[-1].lower() == "loc" and ch.text
+                        ),
+                        None,
+                    )
+                    if loc_el is None or not loc_el.text:
+                        continue
+                    raw_loc = loc_el.text.strip()
+                    norm = normalize_http_url(raw_loc, query_param_rules=query_param_rules)
+                    if not norm or norm in seen_pages:
+                        continue
+                    if urlparse(norm).path.lower().endswith(SKIPPED_LINK_EXTENSIONS):
+                        continue
+                    if not _is_url_in_scope(norm, base_url, monitoring_scope):
+                        continue
+                    seen_pages.add(norm)
+                    discovered.append(norm)
+                    if len(discovered) >= max_urls:
+                        break
+
+    return discovered
+
+
 async def _discover_site_with_playwright(
     base_url: str,
     *,
     max_pages: int,
     settings: MonitorSettings,
     allow_private_urls: bool,
+    crawl_depth: int = 3,
+    monitoring_scope: MonitoringScope = "same_domain",
+    sitemap_url: str | None = None,
+    query_param_rules: dict[str, Any] | None = None,
+    discover_api_endpoints: bool = False,
+    auth_config: dict[str, Any] | None = None,
     retry_urls: list[tuple[str, int]] | None = None,
     on_page_discovered: Callable[[dict[str, Any]], None] | None = None,
+    on_api_endpoints: Callable[[list[dict[str, Any]]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
-    """Priority-ordered Playwright crawl discovering accessible internal pages on the site domain."""
-    start_norm = normalize_http_url(base_url) or base_url
+    """Unified sitemap + Playwright BFS/dynamic/pagination crawler respecting crawl_depth and scope."""
+    start_norm = normalize_http_url(base_url, query_param_rules=query_param_rules) or base_url
     base_host = (urlparse(start_norm).hostname or "").lower()
+    base_site_domain = base_host.removeprefix("www.")
     timeout_ms = settings.default_timeout_ms
     dom_wait_ms = settings.default_dom_wait_ms
     init_wait_ms = settings.default_page_init_wait_ms
     max_nav_attempts = min(2, settings.discovery_max_attempts)
+    max_crawl_depth = max(0, crawl_depth)
     overall_timeout_s = max(
         30.0,
         max_pages * max(10.0, (timeout_ms / 1000.0) * max_nav_attempts),
     )
 
+    auth_headers: dict[str, str] = {}
+    auth_cookies: list[dict[str, Any]] = []
+    if isinstance(auth_config, dict):
+        if isinstance(auth_config.get("headers"), dict):
+            auth_headers = {str(k): str(v) for k, v in auth_config["headers"].items()}
+        if isinstance(auth_config.get("cookies"), list):
+            auth_cookies = [c for c in auth_config["cookies"] if isinstance(c, dict)]
+
+    sitemap_urls = await _discover_sitemap_urls(
+        start_norm,
+        configured_sitemap_url=sitemap_url,
+        max_urls=max_pages * 2,
+        allow_private_urls=allow_private_urls,
+        monitoring_scope=monitoring_scope,
+        query_param_rules=query_param_rules,
+        auth_headers=auth_headers,
+    )
+
     async def _run() -> list[dict[str, Any]]:
-        heap: list[tuple[int, int, int, str]] = []
+        heap: list[tuple[int, int, int, str, str, DiscoverySource]] = []
         seq = 0
         queued: set[str] = set()
 
-        def _push_candidate(candidate_url: str, candidate_depth: int) -> None:
+        def _push_candidate(
+            candidate_url: str,
+            candidate_depth: int,
+            *,
+            source: DiscoverySource = "internal_link",
+            original_url: str | None = None,
+        ) -> None:
             nonlocal seq
-            norm = normalize_http_url(candidate_url) or candidate_url
+            if candidate_depth > max_crawl_depth and source != "sitemap":
+                return
+            norm = normalize_http_url(candidate_url, query_param_rules=query_param_rules) or candidate_url
             if norm in queued:
                 return
             _, rank = classify_page_priority(norm, crawl_depth=candidate_depth)
             queued.add(norm)
             seq += 1
-            heapq.heappush(heap, (rank, max(0, candidate_depth), seq, norm))
+            heapq.heappush(
+                heap,
+                (rank, max(0, candidate_depth), seq, norm, original_url or candidate_url, source),
+            )
 
-        _push_candidate(start_norm, 0)
+        _push_candidate(start_norm, 0, source="internal_link", original_url=base_url)
+        for sm_url in sitemap_urls:
+            _push_candidate(sm_url, min(1, max_crawl_depth), source="sitemap", original_url=sm_url)
         for retry_url, retry_depth in retry_urls or ():
-            retry_norm = normalize_http_url(retry_url) or retry_url
-            retry_host = (urlparse(retry_norm).hostname or "").lower()
-            if is_same_site(retry_host, base_host):
-                _push_candidate(retry_norm, max(0, retry_depth))
+            retry_norm = normalize_http_url(retry_url, query_param_rules=query_param_rules) or retry_url
+            if _is_url_in_scope(retry_norm, start_norm, monitoring_scope):
+                _push_candidate(retry_norm, max(0, retry_depth), source="internal_link")
 
         visited: set[str] = set()
         results: list[dict[str, Any]] = []
+        discovered_apis: dict[str, dict[str, Any]] = {}
         accessible_count = 0
         attempts = 0
         max_attempts = max(max_pages * 3, max_pages + 10)
@@ -876,12 +1278,54 @@ async def _discover_site_with_playwright(
             default_timeout_ms=timeout_ms,
         ) as session:
             assert session.page is not None
+            if session._context is not None:
+                if auth_headers:
+                    with suppress(Exception):
+                        await session._context.set_extra_http_headers(auth_headers)
+                if auth_cookies:
+                    with suppress(Exception):
+                        await session._context.add_cookies(auth_cookies)  # type: ignore[arg-type]
             page = session.page
+            current_landed_url = start_norm
+
+            def _attach_api_listener(pg: Page) -> None:
+                if not discover_api_endpoints:
+                    return
+
+                def _on_resp(resp: Any) -> None:
+                    if len(discovered_apis) >= 50:
+                        return
+                    with suppress(Exception):
+                        req = resp.request
+                        if req.method.upper() != "GET" or not (200 <= resp.status < 300):
+                            return
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "json" not in ctype or req.resource_type not in {"xhr", "fetch", "other"}:
+                            return
+                        parsed = urlparse(resp.url)
+                        resp_host = (parsed.hostname or "").lower().removeprefix("www.")
+                        if not is_same_site(resp_host, base_site_domain, allow_subdomains=True):
+                            return
+                        path_low = f"{parsed.path}?{parsed.query}".lower()
+                        if any(hint in path_low for hint in _IGNORED_API_PATH_HINTS):
+                            return
+                        if resp.url not in discovered_apis:
+                            discovered_apis[resp.url] = {
+                                "url": resp.url,
+                                "method": "GET",
+                                "status": int(resp.status),
+                                "content_type": ctype,
+                                "discovered_on": current_landed_url,
+                            }
+
+                pg.on("response", _on_resp)
+
+            _attach_api_listener(page)
 
             while heap and accessible_count < max_pages and attempts < max_attempts:
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                _, depth, _, target_url = heapq.heappop(heap)
+                _, depth, _, target_url, orig_url, source = heapq.heappop(heap)
                 if target_url in visited:
                     continue
                 visited.add(target_url)
@@ -894,6 +1338,7 @@ async def _discover_site_with_playwright(
                     session.last_blocked_error = None
                     if page.is_closed():
                         page = await session.reset_page()
+                        _attach_api_listener(page)
                     try:
                         response = await navigate_to_url(
                             page,
@@ -904,10 +1349,12 @@ async def _discover_site_with_playwright(
                             init_wait_ms=init_wait_ms,
                         )
                         http_status = response.status if response is not None else None
-                        landed_norm = normalize_http_url(page.url) or page.url
-                        landed_host = (urlparse(landed_norm).hostname or "").lower()
-                        if not is_same_site(landed_host, base_host):
-                            logger.info("Discovery skipped %s: redirected off-domain to %s", target_url, page.url)
+                        landed_norm = (
+                            normalize_http_url(page.url, query_param_rules=query_param_rules)
+                            or page.url
+                        )
+                        if not _is_url_in_scope(landed_norm, start_norm, monitoring_scope):
+                            logger.info("Discovery skipped %s: redirected out of scope to %s", target_url, page.url)
                             final_failure = None
                             break
                         if landed_norm != target_url:
@@ -915,15 +1362,20 @@ async def _discover_site_with_playwright(
                                 final_failure = None
                                 break
                             visited.add(landed_norm)
+                        current_landed_url = landed_norm
 
                         if http_status is not None and http_status >= 400:
                             is_transient_http = http_status >= 500 or http_status == 429
                             priority, _ = classify_page_priority(landed_norm, crawl_depth=depth)
                             final_failure = {
                                 "url": landed_norm,
+                                "original_url": orig_url,
+                                "canonical_url": None,
                                 "title": "",
                                 "crawl_depth": depth,
                                 "priority": priority,
+                                "page_category": classify_page_category(landed_norm, base_url=start_norm),
+                                "discovery_source": source,
                                 "discovery_status": "failed",
                                 "http_status": http_status,
                                 "error_details": f"HTTP error: HTTP {http_status}",
@@ -945,13 +1397,53 @@ async def _discover_site_with_playwright(
                         if settings.default_wait_after_load_ms > 0:
                             await page.wait_for_timeout(min(settings.default_wait_after_load_ms, 500))
 
+                        initial_regular, initial_pag, canonical_norm = await _extract_discovery_links(
+                            page,
+                            start_norm,
+                            monitoring_scope=monitoring_scope,
+                            query_param_rules=query_param_rules,
+                        )
+                        if canonical_norm and canonical_norm != landed_norm:
+                            # Only treat canonical as a duplicate redirect when it is already visited and shares path/no distinct query.
+                            if canonical_norm in visited and not urlparse(landed_norm).query:
+                                final_failure = None
+                                break
+
+                        # Scroll + optional Load More check to reveal dynamic JS links
+                        dynamic_regular: list[str] = []
+                        dynamic_pag: list[str] = []
+                        if accessible_count < max_pages and depth < max_crawl_depth:
+                            with suppress(Exception):
+                                await scroll_and_wait(
+                                    page,
+                                    scroll_step_px=800,
+                                    scroll_delay_ms=120,
+                                    max_scroll_steps=4,
+                                )
+                                await click_load_more_buttons(page, max_clicks=2, wait_ms=350)
+                                after_regular, after_pag, _ = await _extract_discovery_links(
+                                    page,
+                                    start_norm,
+                                    monitoring_scope=monitoring_scope,
+                                    query_param_rules=query_param_rules,
+                                )
+                                initial_reg_set = set(initial_regular)
+                                initial_pag_set = set(initial_pag)
+                                dynamic_regular = [u for u in after_regular if u not in initial_reg_set]
+                                dynamic_pag = [u for u in after_pag if u not in initial_pag_set]
+
                         title = (await page.title()).strip()
                         priority, _ = classify_page_priority(landed_norm, title=title, crawl_depth=depth)
+                        category = classify_page_category(landed_norm, title=title, base_url=start_norm)
                         discovered_item = {
                             "url": landed_norm,
+                            "original_url": orig_url,
+                            "canonical_url": canonical_norm,
                             "title": title,
                             "crawl_depth": depth,
                             "priority": priority,
+                            "page_category": category,
+                            "discovery_source": source,
                             "discovery_status": "discovered",
                             "http_status": http_status,
                             "error_details": None,
@@ -963,10 +1455,16 @@ async def _discover_site_with_playwright(
                         accessible_count += 1
                         final_failure = None
 
-                        if accessible_count < max_pages:
-                            for link in await _extract_normalized_internal_links(page, base_host):
+                        if accessible_count < max_pages and depth < max_crawl_depth:
+                            for link in initial_regular:
                                 if link not in visited and link not in queued:
-                                    _push_candidate(link, depth + 1)
+                                    _push_candidate(link, depth + 1, source="internal_link")
+                            for link in dynamic_regular:
+                                if link not in visited and link not in queued:
+                                    _push_candidate(link, depth + 1, source="dynamic_js")
+                            for link in [*initial_pag, *dynamic_pag]:
+                                if link not in visited and link not in queued:
+                                    _push_candidate(link, depth + 1, source="pagination")
                         break
                     except Exception as exc:
                         error_details, should_retry = _classify_navigation_error(
@@ -976,9 +1474,13 @@ async def _discover_site_with_playwright(
                         priority, _ = classify_page_priority(target_url, crawl_depth=depth)
                         final_failure = {
                             "url": target_url,
+                            "original_url": orig_url,
+                            "canonical_url": None,
                             "title": "",
                             "crawl_depth": depth,
                             "priority": priority,
+                            "page_category": classify_page_category(target_url, base_url=start_norm),
+                            "discovery_source": source,
                             "discovery_status": "failed",
                             "http_status": None,
                             "error_details": error_details,
@@ -992,6 +1494,7 @@ async def _discover_site_with_playwright(
                                 error_details,
                             )
                             page = await session.reset_page()
+                            _attach_api_listener(page)
                             continue
                         logger.warning("Discovery failed for %s: %s", target_url, error_details)
                         break
@@ -1002,6 +1505,9 @@ async def _discover_site_with_playwright(
                         with suppress(Exception):
                             on_page_discovered(final_failure)
 
+        if discover_api_endpoints and on_api_endpoints is not None:
+            with suppress(Exception):
+                on_api_endpoints(list(discovered_apis.values()))
         return results
 
     return await asyncio.wait_for(_run(), timeout=overall_timeout_s)
@@ -1012,8 +1518,15 @@ def _run_discovery_in_proactor(
     max_pages: int,
     settings: MonitorSettings,
     allow_private_urls: bool,
+    crawl_depth: int = 3,
+    monitoring_scope: MonitoringScope = "same_domain",
+    sitemap_url: str | None = None,
+    query_param_rules: dict[str, Any] | None = None,
+    discover_api_endpoints: bool = False,
+    auth_config: dict[str, Any] | None = None,
     retry_urls: list[tuple[str, int]] | None = None,
     on_page_discovered: Callable[[dict[str, Any]], None] | None = None,
+    on_api_endpoints: Callable[[list[dict[str, Any]]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Run Playwright site discovery inside a Windows ProactorEventLoop."""
@@ -1023,8 +1536,15 @@ def _run_discovery_in_proactor(
             max_pages=max_pages,
             settings=settings,
             allow_private_urls=allow_private_urls,
+            crawl_depth=crawl_depth,
+            monitoring_scope=monitoring_scope,
+            sitemap_url=sitemap_url,
+            query_param_rules=query_param_rules,
+            discover_api_endpoints=discover_api_endpoints,
+            auth_config=auth_config,
             retry_urls=retry_urls,
             on_page_discovered=on_page_discovered,
+            on_api_endpoints=on_api_endpoints,
             cancel_event=cancel_event,
         ),
         loop_factory=asyncio.ProactorEventLoop,
@@ -1434,6 +1954,10 @@ class ChangeMonitorService:
                 prev_phase3_snap is not None
                 and prev_phase3_snap.resources_hash
                 and res_fp["resources_hash"] != prev_phase3_snap.resources_hash
+                and compare_visual_resources_and_styles(
+                    prev_phase3_snap,
+                    {"resources": res_fp},
+                ).get("has_visual_changes")
             )
             _, curr_api_hash = extract_api_snapshot(state.api_responses)
             api_changed = bool(
@@ -1466,9 +1990,10 @@ class ChangeMonitorService:
                         settings=self.settings,
                         visual_elements=snapshot.get("visual_elements"),
                         dom_only_visual_hint=True,
+                        ignore_regions=state.noise_boxes,
                         ocr_fn=lambda _: (None, "skipped"),
                     )
-                    if ssim_chk < self.settings.ssim_threshold and regions_chk:
+                    if regions_chk or (ssim_chk < self.settings.ssim_threshold and ratio_chk > 0):
                         periodic_visual_hit = (ssim_chk, ratio_chk, regions_chk, ocr_chk)
                         tier1 = "visual_only"
                 if tier1 == "no_change":
@@ -1517,13 +2042,16 @@ class ChangeMonitorService:
 
             if periodic_visual_hit is not None:
                 ssim_score, visual_diff_ratio, changed_regions, ocr_findings = periodic_visual_hit
-            elif tier1 in {"visual_only", "both"} and baseline_png is not None:
+            elif (
+                tier1 in {"visual_only", "both"} or resources_changed or layout_only_changed
+            ) and baseline_png is not None:
                 ssim_score, visual_diff_ratio, changed_regions, ocr_findings = analyze_visual_diff(
                     baseline_png,
                     state.screenshot_bytes,
                     settings=self.settings,
                     visual_elements=snapshot.get("visual_elements"),
                     dom_only_visual_hint=(tier1 == "visual_only"),
+                    ignore_regions=state.noise_boxes,
                 )
 
             noise_filtered_count = 0
@@ -1558,6 +2086,19 @@ class ChangeMonitorService:
                     prev_phase3_snap is not None
                     and prev_phase3_snap.resources_hash
                     and res_fp["resources_hash"] != prev_phase3_snap.resources_hash
+                    and compare_visual_resources_and_styles(
+                        prev_phase3_snap,
+                        {"resources": res_fp},
+                        visual_diff={"has_pixel_changes": bool(changed_regions)},
+                    ).get("has_visual_changes")
+                )
+            elif resources_changed and prev_phase3_snap is not None:
+                resources_changed = bool(
+                    compare_visual_resources_and_styles(
+                        prev_phase3_snap,
+                        {"resources": res_fp},
+                        visual_diff={"has_pixel_changes": bool(changed_regions)},
+                    ).get("has_visual_changes")
                 )
 
             if not semantic_changes and not changed_regions and not resources_changed and not layout_only_changed and not api_changed:
@@ -2073,38 +2614,69 @@ class ChangeMonitorService:
             checked_at=record.checked_at,
             next_run_at=compute_next_run_iso(target.interval_seconds),
         )
+        if record.status in {"failed", "blocked"}:
+            self.storage.update_page_monitoring_outcome(
+                target_id=target.target_id,
+                monitoring_status="failed",
+                last_scan_error=record.error_details or "Monitoring check failed.",
+            )
+        else:
+            self.storage.update_page_monitoring_outcome(
+                target_id=target.target_id,
+                monitoring_status="monitored",
+                last_successful_scan_at=record.completed_at or record.checked_at,
+                clear_error=True,
+            )
         return record
 
     async def discover_site(
         self,
         site_id: str,
         *,
+        sitemap_url: str | None = None,
+        crawl_depth: int | None = None,
         max_pages: int | None = None,
         monitor_interval_seconds: int | None = None,
+        monitoring_scope: MonitoringScope | None = None,
+        discover_api_endpoints: bool | None = None,
         register_for_monitoring: bool = True,
+        defer_schedule: bool = False,
     ) -> SiteDiscoveryStatus:
-        """Crawl a registered website via Playwright BFS, store pages, and register monitor targets."""
+        """Crawl a registered website via Sitemap + Playwright BFS, store classified pages, and register targets."""
         site = self.storage.get_site(site_id)
         if site is None:
             raise KeyError(f"Registered site '{site_id}' not found.")
 
+        effective_sitemap = sitemap_url if sitemap_url is not None else site.sitemap_url
+        effective_depth = crawl_depth if crawl_depth is not None else site.crawl_depth
         effective_max_pages = max_pages if max_pages is not None else site.max_pages
         effective_interval = (
             monitor_interval_seconds
             if monitor_interval_seconds is not None
             else site.monitor_interval_seconds
         )
+        effective_scope = monitoring_scope if monitoring_scope is not None else site.monitoring_scope
+        effective_api_disc = (
+            discover_api_endpoints
+            if discover_api_endpoints is not None
+            else site.discover_api_endpoints
+        )
         allow_private = (
             self.settings.allow_private_urls
             if site.allow_private_urls is None
             else site.allow_private_urls
         )
+        auth_config = self.storage.get_site_auth_config(site_id)
 
         self.storage.update_site_discovery_state(
             site_id,
             status="discovering",
+            sitemap_url=effective_sitemap,
+            crawl_depth=effective_depth,
             max_pages=effective_max_pages,
             monitor_interval_seconds=effective_interval,
+            monitoring_scope=effective_scope,
+            discover_api_endpoints=effective_api_disc,
             discovery_started_at=utc_now_iso(),
             discovery_completed_at=None,
             discovery_error=None,
@@ -2124,6 +2696,8 @@ class ChangeMonitorService:
         root_error: str | None = None
 
         def _compute_priority_next_run(priority: PagePriority) -> str:
+            if defer_schedule:
+                return compute_next_run_iso(effective_interval)
             if priority == "high":
                 return utc_now_iso()
             delay_seconds = 2 if priority == "medium" else min(effective_interval, 8)
@@ -2142,12 +2716,18 @@ class ChangeMonitorService:
             page_url = str(item["url"])
             discovery_status = item["discovery_status"]
             title = str(item.get("title") or "")
-            crawl_depth = int(item.get("crawl_depth") or 0)
+            crawl_depth_val = int(item.get("crawl_depth") or 0)
             priority: PagePriority = item.get("priority") or classify_page_priority(
                 page_url,
                 title=title,
-                crawl_depth=crawl_depth,
+                crawl_depth=crawl_depth_val,
             )[0]
+            page_category: PageCategory = item.get("page_category") or classify_page_category(
+                page_url,
+                title=title,
+                base_url=site.base_url,
+            )
+            discovery_source: DiscoverySource = item.get("discovery_source") or "internal_link"
 
             with persist_lock:
                 if page_url in persisted_urls:
@@ -2185,24 +2765,33 @@ class ChangeMonitorService:
                                 )
                             )
                             target_id = target.target_id
-                elif crawl_depth == 0 and root_error is None:
+                elif crawl_depth_val == 0 and root_error is None:
                     root_error = item.get("error_details")
 
                 self.storage.upsert_discovered_page(
                     site_id=site_id,
                     url=page_url,
+                    original_url=str(item.get("original_url") or page_url),
+                    canonical_url=item.get("canonical_url"),
                     title=title,
-                    crawl_depth=crawl_depth,
+                    crawl_depth=crawl_depth_val,
                     priority=priority,
+                    page_category=page_category,
+                    discovery_source=discovery_source,
                     discovery_status=discovery_status,
                     http_status=item.get("http_status"),
                     error_details=item.get("error_details"),
                     monitor_target_id=target_id,
+                    query_param_rules=site.query_param_rules,
                 )
 
         def _on_page_discovered(item: dict[str, Any]) -> None:
             if not cancel_event.is_set():
                 _persist_discovered_item(item, check_site_discovering=True)
+
+        def _on_api_endpoints(endpoints: list[dict[str, Any]]) -> None:
+            if not cancel_event.is_set() and endpoints:
+                self.storage.save_site_api_endpoints(site_id, endpoints)
 
         cancel_event = threading.Event()
         self._discovery_cancel_events[site_id] = cancel_event
@@ -2215,8 +2804,15 @@ class ChangeMonitorService:
                     effective_max_pages,
                     self.settings,
                     allow_private,
+                    effective_depth,
+                    effective_scope,
+                    effective_sitemap,
+                    site.query_param_rules,
+                    effective_api_disc,
+                    auth_config,
                     retry_urls,
                     _on_page_discovered,
+                    _on_api_endpoints,
                     cancel_event,
                 )
             else:
@@ -2225,8 +2821,15 @@ class ChangeMonitorService:
                     max_pages=effective_max_pages,
                     settings=self.settings,
                     allow_private_urls=allow_private,
+                    crawl_depth=effective_depth,
+                    monitoring_scope=effective_scope,
+                    sitemap_url=effective_sitemap,
+                    query_param_rules=site.query_param_rules,
+                    discover_api_endpoints=effective_api_disc,
+                    auth_config=auth_config,
                     retry_urls=retry_urls,
                     on_page_discovered=_on_page_discovered,
+                    on_api_endpoints=_on_api_endpoints,
                     cancel_event=cancel_event,
                 )
 
@@ -2277,6 +2880,7 @@ class ChangeMonitorService:
         url: str,
         title: str,
         check_record: MonitorCheckRecord,
+        previous_scan_number: int | None = None,
     ) -> ScanPageResultRecord:
         """Build human-readable ScanPageResultRecord strictly from real backend detection records."""
         result_id = str(uuid.uuid4())
@@ -2358,7 +2962,11 @@ class ChangeMonitorService:
                 screenshot_generation_status=check_record.screenshot_generation_status,
                 previous_captured_at=snap_obj.captured_at if snap_obj else None,
                 current_captured_at=check_record.completed_at or check_record.checked_at,
-                comparison_label="Previous successful capture",
+                comparison_label=(
+                    f"Scan #{previous_scan_number}"
+                    if previous_scan_number is not None
+                    else "Previous successful capture"
+                ),
                 snapshot_screenshot_url=shot_url,
                 summary_lines=["Unchanged — no content, HTML, image, CSS/visual, or API changes detected."],
                 detected_at=check_record.completed_at or check_record.checked_at,
@@ -2390,19 +2998,58 @@ class ChangeMonitorService:
         details: list[dict[str, Any]] = []
         summary_lines: list[str] = []
         flags = {"text": False, "html": False, "image": False, "css_visual": False, "api": False}
+        det_timestamp = (
+            matched_event.detected_at
+            if matched_event is not None
+            else (check_record.completed_at or check_record.checked_at)
+        )
+        evidence_ref = (
+            f"/api/events/{matched_event.event_id}/evidence"
+            if matched_event is not None
+            else (f"/api/checks/{check_record.check_id}" if check_record.check_id else None)
+        )
+        seen_detail_sigs: dict[tuple[str, str, str], int] = {}
+
+        def _append_detail(entry: dict[str, Any], detection_method: str) -> None:
+            sig = (
+                str(entry.get("where") or "").strip().lower(),
+                str(entry.get("previous_value") if entry.get("previous_value") is not None else ""),
+                str(entry.get("current_value") if entry.get("current_value") is not None else ""),
+            )
+            if sig[1] or sig[2]:
+                existing_idx = seen_detail_sigs.get(sig)
+                if existing_idx is not None:
+                    existing_entry = details[existing_idx]
+                    prev_m = str(existing_entry.get("detection_method") or "")
+                    methods = [m.strip() for m in prev_m.split(",") if m.strip()]
+                    if detection_method not in methods:
+                        methods.append(detection_method)
+                        existing_entry["detection_method"] = ", ".join(methods)
+                    return
+                seen_detail_sigs[sig] = len(details)
+            details.append(
+                {
+                    **entry,
+                    "page_url": url,
+                    "detection_method": detection_method,
+                    "timestamp": det_timestamp,
+                    "evidence_reference": evidence_ref,
+                }
+            )
 
         for sem in check_record.semantic_changes:
             is_price = sem.change_type == "price_changed"
             flags["text"] = True
-            details.append(
+            _append_detail(
                 {
                     "category": "Text Changes",
                     "what": sem.summary,
-                    "where": sem.parent_context or sem.selector_hint or "Page content",
+                    "where": sem.parent_context or sem.selector_hint or sem.element_key or "Page content",
                     "previous_value": sem.old_value,
                     "current_value": sem.new_value,
                     "kind": "price" if is_price else sem.change_type,
-                }
+                },
+                "semantic_dom",
             )
 
         content_changes_n = len(check_record.semantic_changes)
@@ -2441,7 +3088,7 @@ class ChangeMonitorService:
             if has_struct_change:
                 flags["html"] = True
                 for sec in merkle_diff.get("added_sections", [])[:4]:
-                    details.append(
+                    _append_detail(
                         {
                             "category": "HTML / Structure",
                             "what": f"Added page section '{sec}'",
@@ -2449,10 +3096,11 @@ class ChangeMonitorService:
                             "previous_value": None,
                             "current_value": sec,
                             "kind": "added_section",
-                        }
+                        },
+                        "merkle_tree",
                     )
                 for sec in merkle_diff.get("removed_sections", [])[:4]:
-                    details.append(
+                    _append_detail(
                         {
                             "category": "HTML / Structure",
                             "what": f"Removed page section '{sec}'",
@@ -2460,10 +3108,11 @@ class ChangeMonitorService:
                             "previous_value": sec,
                             "current_value": None,
                             "kind": "removed_section",
-                        }
+                        },
+                        "merkle_tree",
                     )
                 for elem in modified_elems[:6]:
-                    details.append(
+                    _append_detail(
                         {
                             "category": "HTML / Structure",
                             "what": f"Modified element '{elem.get('element_id')}' ({elem.get('element_type')})",
@@ -2471,11 +3120,12 @@ class ChangeMonitorService:
                             "previous_value": elem.get("previous_hash"),
                             "current_value": elem.get("current_hash"),
                             "kind": "modified_element",
-                        }
+                        },
+                        "merkle_tree",
                     )
                 if not added_elems and not removed_elems and not modified_elems:
                     for sec in merkle_diff.get("changed_sections", [])[:4]:
-                        details.append(
+                        _append_detail(
                             {
                                 "category": "HTML / Structure",
                                 "what": f"DOM structure or attributes updated in '{sec}'",
@@ -2483,7 +3133,8 @@ class ChangeMonitorService:
                                 "previous_value": (prev_snap.section_hashes or {}).get(sec),
                                 "current_value": (curr_snap.section_hashes or {}).get(sec),
                                 "kind": "changed_section",
-                            }
+                            },
+                            "merkle_tree",
                         )
 
             for ch in entity_changes[:12]:
@@ -2508,7 +3159,7 @@ class ChangeMonitorService:
                 else:
                     flags["html"] = True
                     cat_label = "HTML / Structure"
-                details.append(
+                _append_detail(
                     {
                         "category": cat_label,
                         "what": f"{etype.title()} '{ch.get('entity_key')}' {kind}",
@@ -2516,7 +3167,8 @@ class ChangeMonitorService:
                         "previous_value": ch.get("before"),
                         "current_value": ch.get("after"),
                         "kind": kind,
-                    }
+                    },
+                    "structured_entity",
                 )
             if not check_record.semantic_changes:
                 content_changes_n += len(entity_changes)
@@ -2535,7 +3187,7 @@ class ChangeMonitorService:
                 else:
                     flags["css_visual"] = True
                     cat_label = "CSS / Visual"
-                details.append(
+                _append_detail(
                     {
                         "category": cat_label,
                         "what": str(rchange.get("detail") or rkind.replace("_", " ").capitalize()),
@@ -2543,14 +3195,15 @@ class ChangeMonitorService:
                         "previous_value": rchange.get("before"),
                         "current_value": rchange.get("after"),
                         "kind": rkind,
-                    }
+                    },
+                    "css_and_resource",
                 )
 
             if layout_diff.get("has_layout_changes"):
                 flags["css_visual"] = True
                 for kind_key in ("visibility_changes", "position_changes", "size_changes"):
                     for litem in (layout_diff.get(kind_key) or [])[:5]:
-                        details.append(
+                        _append_detail(
                             {
                                 "category": "CSS / Visual",
                                 "what": f"{kind_key.replace('_', ' ').title()} on {litem.get('selector')}",
@@ -2558,7 +3211,8 @@ class ChangeMonitorService:
                                 "previous_value": litem.get("before"),
                                 "current_value": litem.get("after"),
                                 "kind": kind_key,
-                            }
+                            },
+                            "layout_geometry",
                         )
                 visual_changes_n = max(
                     visual_changes_n,
@@ -2573,7 +3227,7 @@ class ChangeMonitorService:
             if api_diff.get("has_api_changes"):
                 flags["api"] = True
                 for aitem in (api_diff.get("changes") or [])[:10]:
-                    details.append(
+                    _append_detail(
                         {
                             "category": "API / Data",
                             "what": f"API {aitem.get('kind', 'updated')} at {aitem.get('path', 'payload')}",
@@ -2581,7 +3235,8 @@ class ChangeMonitorService:
                             "previous_value": aitem.get("before"),
                             "current_value": aitem.get("after"),
                             "kind": str(aitem.get("kind") or "modified"),
-                        }
+                        },
+                        "network_api",
                     )
                 content_changes_n += len(api_diff.get("changes") or [])
 
@@ -2589,7 +3244,7 @@ class ChangeMonitorService:
             flags["css_visual"] = True
             visual_changes_n = max(visual_changes_n, len(evidence.changed_regions))
             if not any(d.get("category") == "CSS / Visual" for d in details):
-                details.append(
+                _append_detail(
                     {
                         "category": "CSS / Visual",
                         "what": f"Visual pixel differences detected ({len(evidence.changed_regions)} region(s))",
@@ -2601,7 +3256,8 @@ class ChangeMonitorService:
                             else "Visual difference"
                         ),
                         "kind": "visual_pixel_changed",
-                    }
+                    },
+                    "ssim_opencv",
                 )
 
         if matched_event and matched_event.classification_reason:
@@ -2676,7 +3332,11 @@ class ChangeMonitorService:
                 if curr_snap
                 else (check_record.completed_at or check_record.checked_at)
             ),
-            comparison_label="Previous successful capture",
+            comparison_label=(
+                f"Scan #{previous_scan_number}"
+                if previous_scan_number is not None
+                else "Previous successful capture"
+            ),
             before_screenshot_url=before_url,
             after_screenshot_url=after_url,
             diff_screenshot_url=diff_url,
@@ -2685,13 +3345,13 @@ class ChangeMonitorService:
         )
 
     async def run_site_scan(self, scan_id: str) -> ScanRunRecord | None:
-        """Execute a complete scan run (site discovery + per-page checks) and persist ScanPageResults."""
+        """Execute a complete scan run (site discovery + queued per-page checks with retries) and persist results."""
         run_epoch = self._mutation_epoch
         scan = self.storage.get_scan_run(scan_id)
         if scan is None:
             return None
 
-        baseline_desc = "Previous successful capture"
+        prev_scan: ScanRunRecord | None = None
 
         def _scan_invalidated() -> bool:
             return (
@@ -2708,13 +3368,31 @@ class ChangeMonitorService:
                     SiteRegisterRequest(
                         url=scan.url,
                         max_pages=scan.max_pages,
-                        monitor_interval_seconds=60,
+                        monitor_interval_seconds=3600,
                         allow_private_urls=self.settings.allow_private_urls,
                     )
                 )
+            prev_scan = self.storage.get_latest_successful_scan(
+                site_id=site.site_id,
+                url=scan.url,
+                before_scan_number=scan.scan_number,
+            )
+            has_prior_snapshots = self.storage.site_has_snapshots(
+                site_id=site.site_id,
+                url=scan.url,
+            )
+            baseline_desc = (
+                "Initial baseline created"
+                if (prev_scan is None and not has_prior_snapshots)
+                else "Previous successful capture"
+            )
             self.storage.update_scan_run(
                 scan_id,
                 site_id=site.site_id,
+                previous_scan_id=prev_scan.scan_id if prev_scan else scan.previous_scan_id,
+                previous_scan_number=(
+                    prev_scan.scan_number if prev_scan else scan.previous_scan_number
+                ),
                 baseline_description=baseline_desc,
             )
 
@@ -2723,11 +3401,19 @@ class ChangeMonitorService:
                 max_pages=scan.max_pages,
                 monitor_interval_seconds=site.monitor_interval_seconds,
                 register_for_monitoring=True,
+                defer_schedule=True,
             )
             if _scan_invalidated():
                 return None
 
             pages_to_scan = self.storage.list_discovered_pages(site.site_id)[: scan.max_pages]
+            primary_target_id = next(
+                (p.monitor_target_id for p in pages_to_scan if p.monitor_target_id),
+                None,
+            )
+            if primary_target_id:
+                self.storage.update_scan_run(scan_id, target_id=primary_target_id)
+
             if not pages_to_scan:
                 latest_site = self.storage.get_site(site.site_id)
                 err_msg = (
@@ -2737,6 +3423,13 @@ class ChangeMonitorService:
                 return self.storage.update_scan_run(
                     scan_id,
                     status="failed",
+                    scan_status="failed",
+                    is_baseline=False,
+                    baseline_scan_id=(
+                        (prev_scan.baseline_scan_id or prev_scan.scan_id)
+                        if prev_scan is not None
+                        else None
+                    ),
                     baseline_description="Not available",
                     completed_at=utc_now_iso(),
                     error_details=err_msg,
@@ -2744,12 +3437,27 @@ class ChangeMonitorService:
 
             sem = asyncio.Semaphore(self.settings.max_concurrent_checks)
             lock = asyncio.Lock()
-            counts = {"scanned": 0, "changed": 0, "unchanged": 0, "failed": 0, "baseline": 0}
+            counts = {
+                "scanned": 0,
+                "changed": 0,
+                "total_changes": 0,
+                "unchanged": 0,
+                "failed": 0,
+                "baseline": 0,
+            }
             prev_capture_times: list[str] = []
             curr_capture_times: list[str] = []
+            prev_scan_num = prev_scan.scan_number if prev_scan else scan.previous_scan_number
+            prev_scan_snap_by_url: dict[str, str] = {}
+            if prev_scan is not None:
+                for prev_res in self.storage.list_scan_page_results(prev_scan.scan_id):
+                    if prev_res.result_status != "failed" and prev_res.current_snapshot_id:
+                        prev_scan_snap_by_url[prev_res.url] = prev_res.current_snapshot_id
 
             async def _scan_one(page: Any) -> None:
                 async with sem:
+                    if _scan_invalidated():
+                        return
                     current_scan = self.storage.get_scan_run(scan_id)
                     if current_scan is None:
                         return
@@ -2769,41 +3477,98 @@ class ChangeMonitorService:
                             detected_at=utc_now_iso(),
                         )
                     else:
-                        try:
-                            # Automatic comparison rule: always compare against immediately previous successful snapshot.
-                            latest_snap = self.storage.get_latest_page_snapshot(page.monitor_target_id)
-                            if latest_snap is not None and not latest_snap.is_active_baseline:
-                                self.storage.restore_page_baseline(page.page_id, latest_snap.snapshot_id)
-                            chk = await self.run_check(page.monitor_target_id, force_visual_check=True)
-                            res = self._build_scan_page_result_from_check(
-                                scan=current_scan,
-                                page_id=page.page_id,
-                                target_id=page.monitor_target_id,
-                                url=page.url,
-                                title=page.title,
-                                check_record=chk,
-                            )
-                        except Exception as exc:
-                            res = ScanPageResultRecord(
-                                result_id=str(uuid.uuid4()),
-                                scan_id=scan_id,
-                                page_id=page.page_id,
-                                target_id=page.monitor_target_id,
-                                url=page.url,
-                                title=page.title or page.url,
-                                result_status="failed",
-                                screenshot_generation_status="skipped_failed",
-                                comparison_label="Not available",
-                                summary_lines=[str(exc)],
-                                error_details=str(exc),
-                                detected_at=utc_now_iso(),
-                            )
+                        job, _ = self.storage.enqueue_scan_job(
+                            target_id=page.monitor_target_id,
+                            url=page.url,
+                            site_id=site.site_id,
+                            page_id=page.page_id,
+                            scan_id=scan_id,
+                            job_type="scan",
+                            priority=page.priority,
+                            max_retries=1,
+                        )
+                        res = None
+                        while True:
+                            claimed = self.storage.claim_scan_job(job.job_id)
+                            if claimed is None:
+                                return
+                            try:
+                                target_baseline_snap_id = prev_scan_snap_by_url.get(page.url)
+                                if target_baseline_snap_id:
+                                    ref_snap = self.storage.get_page_snapshot_by_id(target_baseline_snap_id)
+                                    if ref_snap is not None and not ref_snap.is_active_baseline:
+                                        self.storage.restore_page_baseline(page.page_id, ref_snap.snapshot_id)
+                                else:
+                                    latest_snap = self.storage.get_latest_page_snapshot(page.monitor_target_id)
+                                    if latest_snap is not None and not latest_snap.is_active_baseline:
+                                        self.storage.restore_page_baseline(page.page_id, latest_snap.snapshot_id)
+                                chk = await self.run_check(page.monitor_target_id, force_visual_check=True)
+                                if chk.status in {"failed", "blocked"}:
+                                    err_text = chk.error_details or "Check failed."
+                                    is_transient = chk.status == "failed" and any(
+                                        tok in err_text.lower()
+                                        for tok in ("timeout", "err_empty_response", "502", "503", "504")
+                                    )
+                                    updated_job = self.storage.fail_or_retry_scan_job(
+                                        job.job_id,
+                                        err_text,
+                                        retryable=is_transient,
+                                        retry_delay_seconds=0.25,
+                                    )
+                                    if updated_job is not None and updated_job.status == "pending":
+                                        await asyncio.sleep(0.25)
+                                        continue
+                                else:
+                                    self.storage.complete_scan_job(job.job_id)
+                                res = self._build_scan_page_result_from_check(
+                                    scan=current_scan,
+                                    page_id=page.page_id,
+                                    target_id=page.monitor_target_id,
+                                    url=page.url,
+                                    title=page.title,
+                                    check_record=chk,
+                                    previous_scan_number=prev_scan_num,
+                                )
+                                break
+                            except Exception as exc:
+                                updated_job = self.storage.fail_or_retry_scan_job(
+                                    job.job_id,
+                                    str(exc),
+                                    retryable=True,
+                                    retry_delay_seconds=0.25,
+                                )
+                                if updated_job is not None and updated_job.status == "pending":
+                                    await asyncio.sleep(0.25)
+                                    continue
+                                res = ScanPageResultRecord(
+                                    result_id=str(uuid.uuid4()),
+                                    scan_id=scan_id,
+                                    page_id=page.page_id,
+                                    target_id=page.monitor_target_id,
+                                    url=page.url,
+                                    title=page.title or page.url,
+                                    result_status="failed",
+                                    screenshot_generation_status="skipped_failed",
+                                    comparison_label="Not available",
+                                    summary_lines=[str(exc)],
+                                    error_details=str(exc),
+                                    detected_at=utc_now_iso(),
+                                )
+                                break
+                        assert res is not None
 
+                    if _scan_invalidated():
+                        return
                     self.storage.upsert_scan_page_result(res)
                     async with lock:
                         counts["scanned"] += 1
                         if res.result_status == "changed":
                             counts["changed"] += 1
+                            counts["total_changes"] += max(
+                                res.content_change_count + res.visual_change_count,
+                                len(res.change_details),
+                                1,
+                            )
                         elif res.result_status == "failed":
                             counts["failed"] += 1
                         elif res.result_status == "baseline":
@@ -2819,6 +3584,7 @@ class ChangeMonitorService:
                             scan_id,
                             pages_scanned=counts["scanned"],
                             changed_count=counts["changed"],
+                            change_count=counts["total_changes"],
                             unchanged_count=counts["unchanged"],
                             failed_count=counts["failed"],
                         )
@@ -2830,20 +3596,48 @@ class ChangeMonitorService:
                 "failed" if counts["scanned"] > 0 and counts["failed"] == counts["scanned"] else "completed"
             )
             completed_ts = utc_now_iso()
-            prev_ts = max(prev_capture_times) if prev_capture_times else None
+            prev_ts = max(prev_capture_times) if prev_capture_times else (
+                (prev_scan.current_captured_at or prev_scan.completed_at)
+                if prev_scan is not None
+                else None
+            )
             curr_ts = max(curr_capture_times) if curr_capture_times else completed_ts
-            if counts["baseline"] > 0 and counts["baseline"] == (counts["scanned"] - counts["failed"]):
-                final_desc = "Initial baseline created"
-            elif prev_ts is not None:
-                final_desc = "Previous successful capture"
-            else:
+            is_initial_baseline = (
+                final_status == "completed"
+                and counts["baseline"] > 0
+                and counts["baseline"] == (counts["scanned"] - counts["failed"])
+                and prev_scan is None
+            )
+            if final_status == "failed":
+                final_scan_status: ScanOutcomeStatus = "failed"
                 final_desc = "Not available"
+                final_baseline_scan_id = (
+                    (prev_scan.baseline_scan_id or prev_scan.scan_id)
+                    if prev_scan is not None
+                    else None
+                )
+            elif is_initial_baseline:
+                final_scan_status = "initial_baseline"
+                final_desc = "Initial baseline created"
+                final_baseline_scan_id = scan_id
+            elif counts["changed"] > 0:
+                final_scan_status = "changed"
+                final_desc = "Previous successful capture"
+                final_baseline_scan_id = scan_id
+            else:
+                final_scan_status = "no_changes"
+                final_desc = "Previous successful capture"
+                final_baseline_scan_id = scan_id
             return self.storage.update_scan_run(
                 scan_id,
                 status=final_status,
+                scan_status=final_scan_status,
+                is_baseline=is_initial_baseline,
+                baseline_scan_id=final_baseline_scan_id,
                 baseline_description=final_desc,
                 pages_scanned=counts["scanned"],
                 changed_count=counts["changed"],
+                change_count=counts["total_changes"],
                 unchanged_count=counts["unchanged"],
                 failed_count=counts["failed"],
                 previous_captured_at=prev_ts,
@@ -2857,13 +3651,20 @@ class ChangeMonitorService:
             return self.storage.update_scan_run(
                 scan_id,
                 status="failed",
+                scan_status="failed",
+                is_baseline=False,
+                baseline_scan_id=(
+                    (prev_scan.baseline_scan_id or prev_scan.scan_id)
+                    if prev_scan is not None
+                    else None
+                ),
                 completed_at=utc_now_iso(),
                 error_details=str(exc),
             )
 
 
 class MonitorScheduler:
-    """Isolated async interval scheduler supporting 15m, 1h, 1d, and custom intervals."""
+    """Isolated async interval scheduler + SQLite scan-queue worker."""
 
     def __init__(
         self,
@@ -2878,33 +3679,69 @@ class MonitorScheduler:
         self._stop_event = asyncio.Event()
 
     async def run_due_targets(self, now_iso: str | None = None) -> list[MonitorCheckRecord]:
-        """Run checks for all enabled due targets, skipping any target already in flight."""
+        """Enqueue due targets in scan_queue (deduplicated) and execute pending due queue jobs."""
         if self._stop_event.is_set():
             return []
         stop_event = self._stop_event
-        due_targets = [
-            t
-            for t in self.service.storage.list_due_targets(now_iso=now_iso)
-            if t.target_id not in self.service.active_targets
-        ]
-        if not due_targets or stop_event.is_set():
+
+        for t in self.service.storage.list_due_targets(now_iso=now_iso):
+            if t.target_id in self.service.active_targets:
+                continue
+            site_id, page_id = self.service.storage.get_site_page_for_target(t.target_id)
+            self.service.storage.enqueue_scan_job(
+                target_id=t.target_id,
+                url=t.url,
+                site_id=site_id,
+                page_id=page_id if site_id else None,
+                scan_id=None,
+                job_type="scheduled_check",
+                priority=t.priority,
+                max_retries=2,
+            )
+
+        jobs = self.service.storage.claim_next_due_queue_jobs(
+            limit=max(self.service.settings.max_concurrent_checks * 2, 4),
+            now_iso=now_iso,
+        )
+        if not jobs or stop_event.is_set():
             return []
 
-        async def _guarded_run(target_id: str) -> MonitorCheckRecord | None:
+        async def _guarded_job(job: Any) -> MonitorCheckRecord | None:
             if stop_event.is_set():
                 return None
             async with self._semaphore:
                 if stop_event.is_set():
                     return None
-                if self.service.storage.get_target(target_id) is None:
+                if (
+                    job.target_id in self.service.active_targets
+                    or self.service.storage.get_target(job.target_id) is None
+                ):
+                    self.service.storage.complete_scan_job(job.job_id)
                     return None
                 try:
-                    return await self.service.run_check(target_id)
-                except Exception:
-                    logger.exception("Scheduled check failed unexpectedly for target %s", target_id)
+                    rec = await self.service.run_check(job.target_id)
+                    if rec.status in {"failed", "blocked"}:
+                        err_msg = rec.error_details or "Scheduled check failed."
+                        self.service.storage.fail_or_retry_scan_job(
+                            job.job_id,
+                            err_msg,
+                            retryable=(rec.status == "failed"),
+                            retry_delay_seconds=5.0,
+                        )
+                    else:
+                        self.service.storage.complete_scan_job(job.job_id)
+                    return rec
+                except Exception as exc:
+                    logger.exception("Scheduled check failed unexpectedly for target %s", job.target_id)
+                    self.service.storage.fail_or_retry_scan_job(
+                        job.job_id,
+                        str(exc),
+                        retryable=True,
+                        retry_delay_seconds=5.0,
+                    )
                     return None
 
-        results = await asyncio.gather(*(_guarded_run(t.target_id) for t in due_targets))
+        results = await asyncio.gather(*(_guarded_job(job) for job in jobs))
         return [item for item in results if item is not None]
 
     async def _loop(self) -> None:

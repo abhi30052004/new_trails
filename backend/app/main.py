@@ -84,6 +84,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     init_db(settings.database_path)
     monitor_storage.init_db()
+    monitor_storage.recover_stale_running_jobs()
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
     application.state.capture_semaphore_loop = asyncio.get_running_loop()
     monitor_scheduler.start()

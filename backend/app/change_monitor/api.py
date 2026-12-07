@@ -40,17 +40,22 @@ from .storage import (
     MonitorTarget,
     MonitorTargetConfig,
     MonitorVersionRecord,
+    PageCategory,
     PageDiscoveryStatus,
+    PageMonitoringStatus,
     PageOverviewRecord,
     PageSnapshotRecord,
     PageSnapshotSummary,
+    QueueJobStatus,
     RegisteredSite,
     ScanDetailResponse,
     ScanListResponse,
     ScanPageResultRecord,
+    ScanQueueSummaryResponse,
     ScanRunRecord,
     ScanStartRequest,
     SemanticChange,
+    SiteConfigUpdateRequest,
     SiteDiscoveryRequest,
     SiteDiscoveryStatus,
     SiteRegisterRequest,
@@ -697,6 +702,30 @@ def create_site_router(
             )
         return site
 
+    @site_router.patch(
+        "/api/sites/{site_id}",
+        response_model=RegisteredSite,
+    )
+    async def update_site_config_endpoint(
+        site_id: str,
+        payload: SiteConfigUpdateRequest,
+    ) -> RegisteredSite:
+        """Update centralized configuration for a registered website."""
+        _validate_safe_id(site_id, "site_id")
+        try:
+            updated = runtime.storage.update_site_config(site_id, payload)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registered site '{site_id}' not found.",
+            )
+        return updated
+
     @site_router.post(
         "/api/sites/{site_id}/discover",
         response_model=SiteDiscoveryStatus,
@@ -705,7 +734,7 @@ def create_site_router(
         site_id: str,
         payload: SiteDiscoveryRequest | None = Body(default=None),
     ) -> SiteDiscoveryStatus:
-        """Start automatic BFS discovery of internal pages for a registered website."""
+        """Start automatic Sitemap + Playwright discovery of internal pages for a registered website."""
         _validate_safe_id(site_id, "site_id")
         site = runtime.storage.get_site(site_id)
         if site is None:
@@ -724,8 +753,12 @@ def create_site_router(
             runtime.storage.update_site_discovery_state(
                 site_id,
                 status="discovering",
+                sitemap_url=req.sitemap_url,
+                crawl_depth=req.crawl_depth,
                 max_pages=req.max_pages,
                 monitor_interval_seconds=req.monitor_interval_seconds,
+                monitoring_scope=req.monitoring_scope,
+                discover_api_endpoints=req.discover_api_endpoints,
                 discovery_started_at=site.discovery_started_at,
                 discovery_completed_at=None,
                 discovery_error=None,
@@ -733,8 +766,12 @@ def create_site_router(
             task = asyncio.create_task(
                 runtime.service.discover_site(
                     site_id,
+                    sitemap_url=req.sitemap_url,
+                    crawl_depth=req.crawl_depth,
                     max_pages=req.max_pages,
                     monitor_interval_seconds=req.monitor_interval_seconds,
+                    monitoring_scope=req.monitoring_scope,
+                    discover_api_endpoints=req.discover_api_endpoints,
                     register_for_monitoring=req.register_for_monitoring,
                 )
             )
@@ -755,8 +792,12 @@ def create_site_router(
         async with runtime.get_semaphore():
             return await runtime.service.discover_site(
                 site_id,
+                sitemap_url=req.sitemap_url,
+                crawl_depth=req.crawl_depth,
                 max_pages=req.max_pages,
                 monitor_interval_seconds=req.monitor_interval_seconds,
+                monitoring_scope=req.monitoring_scope,
+                discover_api_endpoints=req.discover_api_endpoints,
                 register_for_monitoring=req.register_for_monitoring,
             )
 
@@ -1093,16 +1134,20 @@ def create_site_router(
     async def list_pages_overview_endpoint(
         site_id: str | None = Query(default=None),
         discovery_status: PageDiscoveryStatus | None = Query(default=None),
+        page_category: PageCategory | None = Query(default=None),
+        monitoring_status: PageMonitoringStatus | None = Query(default=None),
         search: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> PagesOverviewResponse:
-        """List discovered pages across sites with monitoring, snapshot, and event summaries."""
+        """List discovered pages across sites with category, monitoring, snapshot, and event summaries."""
         if site_id is not None:
             _validate_safe_id(site_id, "site_id")
         total, pages = runtime.storage.list_pages_overview(
             site_id=site_id,
             discovery_status=discovery_status,
+            page_category=page_category,
+            monitoring_status=monitoring_status,
             search=search,
             limit=limit,
             offset=offset,
@@ -1539,11 +1584,37 @@ def create_site_router(
         tags=["scans"],
     )
     async def list_scans_endpoint(
+        site_id: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> ScanListResponse:
-        """List website scan runs newest first."""
-        scans = runtime.storage.list_scan_runs(limit=limit)
+        """List website scan runs newest first, optionally filtered by website."""
+        if site_id is not None:
+            _validate_safe_id(site_id, "site_id")
+        scans = runtime.storage.list_scan_runs(site_id=site_id, limit=limit)
         return ScanListResponse(total=len(scans), scans=scans)
+
+    @site_router.get(
+        "/api/queue",
+        response_model=ScanQueueSummaryResponse,
+        tags=["scans"],
+    )
+    async def list_scan_queue_endpoint(
+        site_id: str | None = Query(default=None),
+        scan_id: str | None = Query(default=None),
+        job_status: QueueJobStatus | None = Query(default=None, alias="status"),
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> ScanQueueSummaryResponse:
+        """Return SQLite Scan Queue Manager counts and jobs (pending/running/completed/failed/retrying)."""
+        if site_id is not None:
+            _validate_safe_id(site_id, "site_id")
+        if scan_id is not None:
+            _validate_safe_id(scan_id, "scan_id")
+        return runtime.storage.list_scan_queue(
+            site_id=site_id,
+            scan_id=scan_id,
+            status=job_status,
+            limit=limit,
+        )
 
     @site_router.post(
         "/api/scans",
@@ -1566,16 +1637,79 @@ def create_site_router(
             ) from exc
 
         existing_site = runtime.storage.get_site_by_base_url(norm_url)
+        if existing_site is not None and any(
+            v is not None
+            for v in (
+                payload.crawl_depth,
+                payload.sitemap_url,
+                payload.monitoring_scope,
+                payload.discover_api_endpoints,
+                payload.monitor_interval_seconds,
+            )
+        ):
+            try:
+                existing_site = runtime.storage.update_site_config(
+                    existing_site.site_id,
+                    SiteConfigUpdateRequest(
+                        sitemap_url=payload.sitemap_url,
+                        crawl_depth=payload.crawl_depth,
+                        max_pages=payload.max_pages,
+                        monitor_interval_seconds=payload.monitor_interval_seconds,
+                        monitoring_scope=payload.monitoring_scope,
+                        discover_api_endpoints=payload.discover_api_endpoints,
+                    ),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+        elif existing_site is None:
+            try:
+                existing_site = runtime.storage.register_site(
+                    SiteRegisterRequest(
+                        url=norm_url,
+                        sitemap_url=payload.sitemap_url,
+                        crawl_depth=payload.crawl_depth if payload.crawl_depth is not None else 3,
+                        max_pages=payload.max_pages,
+                        monitor_interval_seconds=(
+                            payload.monitor_interval_seconds
+                            if payload.monitor_interval_seconds is not None
+                            else 60
+                        ),
+                        monitoring_scope=payload.monitoring_scope or "same_domain",
+                        discover_api_endpoints=bool(payload.discover_api_endpoints),
+                        allow_private_urls=runtime.settings.allow_private_urls,
+                    )
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+
+        site_id = existing_site.site_id if existing_site else None
+        prev_scan = runtime.storage.get_latest_successful_scan(site_id=site_id, url=norm_url)
+        has_prior_snapshots = runtime.storage.site_has_snapshots(site_id=site_id, url=norm_url)
+        is_initial = prev_scan is None and not has_prior_snapshots
         baseline_desc = (
-            "Previous successful capture" if existing_site else "Initial baseline created"
+            "Initial baseline created" if is_initial else "Previous successful capture"
         )
         scan = runtime.storage.create_scan_run(
             url=norm_url,
             max_pages=payload.max_pages,
-            compare_against="previous_scan",
+            compare_against="initial" if is_initial else "previous_scan",
             include_summary=payload.include_summary,
             include_screenshots=payload.include_screenshots,
-            site_id=existing_site.site_id if existing_site else None,
+            site_id=site_id,
+            is_baseline=is_initial,
+            previous_scan_id=prev_scan.scan_id if prev_scan else None,
+            previous_scan_number=prev_scan.scan_number if prev_scan else None,
+            baseline_scan_id=(
+                (prev_scan.baseline_scan_id or prev_scan.scan_id)
+                if prev_scan is not None
+                else None
+            ),
             baseline_description=baseline_desc,
         )
         task = asyncio.create_task(runtime.service.run_site_scan(scan.scan_id))

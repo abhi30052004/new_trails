@@ -43,7 +43,22 @@ EventEvidenceStatus = Literal["none", "pending", "ready", "partial_missing_befor
 CaptureMode = Literal["full_page", "viewport"]
 ScanCompareMode = Literal["previous_scan", "latest_baseline", "initial"]
 ScanRunStatus = Literal["running", "completed", "failed"]
+ScanOutcomeStatus = Literal["running", "initial_baseline", "changed", "no_changes", "failed"]
 ScanPageStatus = Literal["changed", "unchanged", "failed", "baseline"]
+MonitoringScope = Literal["same_domain", "subdomains", "path_prefix"]
+PageCategory = Literal[
+    "Homepage",
+    "Category Page",
+    "Product Page",
+    "Search Page",
+    "Content Page",
+    "Blog Page",
+    "Landing Page",
+    "Other / Unknown",
+]
+DiscoverySource = Literal["sitemap", "internal_link", "dynamic_js", "pagination", "manual"]
+PageMonitoringStatus = Literal["discovered", "pending", "monitored", "failed", "disabled"]
+QueueJobStatus = Literal["pending", "running", "completed", "failed"]
 
 
 class DuplicateSiteError(ValueError):
@@ -297,8 +312,16 @@ class SiteRegisterRequest(BaseModel):
 
     url: str
     name: str | None = None
+    sitemap_url: str | None = None
+    crawl_depth: int = Field(default=3, ge=0, le=10)
     max_pages: int = Field(default=25, ge=1, le=200)
     monitor_interval_seconds: int = Field(default=40, ge=1)
+    monitoring_scope: MonitoringScope = "same_domain"
+    query_param_rules: dict[str, Any] = Field(
+        default_factory=lambda: {"mode": "default", "params": []}
+    )
+    discover_api_endpoints: bool = False
+    auth_config: dict[str, Any] | None = None
     allow_private_urls: bool | None = None
 
     @model_validator(mode="before")
@@ -316,6 +339,28 @@ class SiteRegisterRequest(BaseModel):
             raise ValueError("Website URL cannot be empty.")
         return cleaned
 
+    @field_validator("sitemap_url")
+    @classmethod
+    def _clean_sitemap_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class SiteConfigUpdateRequest(BaseModel):
+    """Request payload to update centralized discovery and monitoring settings for a site."""
+
+    name: str | None = None
+    sitemap_url: str | None = None
+    crawl_depth: int | None = Field(default=None, ge=0, le=10)
+    max_pages: int | None = Field(default=None, ge=1, le=200)
+    monitor_interval_seconds: int | None = Field(default=None, ge=1)
+    monitoring_scope: MonitoringScope | None = None
+    query_param_rules: dict[str, Any] | None = None
+    discover_api_endpoints: bool | None = None
+    auth_config: dict[str, Any] | None = None
+
 
 class RegisteredSite(BaseModel):
     """Persisted registered website and its discovery summary."""
@@ -325,8 +370,17 @@ class RegisteredSite(BaseModel):
     base_url: str
     domain: str
     status: SiteStatus
+    sitemap_url: str | None = None
+    crawl_depth: int = 3
     max_pages: int
     monitor_interval_seconds: int
+    monitoring_scope: MonitoringScope = "same_domain"
+    query_param_rules: dict[str, Any] = Field(
+        default_factory=lambda: {"mode": "default", "params": []}
+    )
+    discover_api_endpoints: bool = False
+    has_auth_config: bool = False
+    api_endpoints: list[dict[str, Any]] = Field(default_factory=list)
     allow_private_urls: bool | None = None
     pages_discovered: int = 0
     pages_failed: int = 0
@@ -344,12 +398,19 @@ class DiscoveredPageRecord(BaseModel):
     page_id: str
     site_id: str
     url: str
+    original_url: str = ""
+    canonical_url: str | None = None
     title: str
     crawl_depth: int
     priority: PagePriority = "medium"
+    page_category: PageCategory = "Other / Unknown"
+    discovery_source: DiscoverySource = "internal_link"
     discovery_status: PageDiscoveryStatus
+    monitoring_status: PageMonitoringStatus = "discovered"
     http_status: int | None = None
     error_details: str | None = None
+    last_successful_scan_at: str | None = None
+    last_scan_error: str | None = None
     monitor_target_id: str | None = None
     discovered_at: str
     updated_at: str
@@ -358,8 +419,12 @@ class DiscoveredPageRecord(BaseModel):
 class SiteDiscoveryRequest(BaseModel):
     """Optional parameters when starting automatic website discovery."""
 
+    sitemap_url: str | None = None
+    crawl_depth: int | None = Field(default=None, ge=0, le=10)
     max_pages: int | None = Field(default=None, ge=1, le=200)
     monitor_interval_seconds: int | None = Field(default=None, ge=1)
+    monitoring_scope: MonitoringScope | None = None
+    discover_api_endpoints: bool | None = None
     register_for_monitoring: bool = True
     background: bool = False
 
@@ -486,12 +551,19 @@ class PageOverviewRecord(BaseModel):
     site_name: str
     site_base_url: str
     url: str
+    original_url: str = ""
+    canonical_url: str | None = None
     title: str
     crawl_depth: int
     priority: PagePriority = "medium"
+    page_category: PageCategory = "Other / Unknown"
+    discovery_source: DiscoverySource = "internal_link"
     discovery_status: PageDiscoveryStatus
+    monitoring_status: PageMonitoringStatus = "discovered"
     http_status: int | None = None
     error_details: str | None = None
+    last_successful_scan_at: str | None = None
+    last_scan_error: str | None = None
     monitor_target_id: str | None = None
     monitoring_enabled: bool = False
     interval_seconds: int | None = None
@@ -530,6 +602,11 @@ class ScanStartRequest(BaseModel):
 
     url: str
     max_pages: int = Field(default=10, ge=1, le=200)
+    crawl_depth: int | None = Field(default=None, ge=0, le=10)
+    sitemap_url: str | None = None
+    monitoring_scope: MonitoringScope | None = None
+    discover_api_endpoints: bool | None = None
+    monitor_interval_seconds: int | None = Field(default=None, ge=1)
     compare_against: ScanCompareMode = "previous_scan"
     include_summary: bool = True
     include_screenshots: bool = True
@@ -549,15 +626,22 @@ class ScanRunRecord(BaseModel):
     scan_id: str
     scan_number: int
     site_id: str | None = None
+    target_id: str | None = None
     url: str
     max_pages: int
     compare_against: ScanCompareMode
     include_summary: bool = True
     include_screenshots: bool = True
     status: ScanRunStatus = "running"
+    scan_status: ScanOutcomeStatus = "running"
+    is_baseline: bool = False
+    previous_scan_id: str | None = None
+    previous_scan_number: int | None = None
+    baseline_scan_id: str | None = None
     baseline_description: str = ""
     pages_scanned: int = 0
     changed_count: int = 0
+    change_count: int = 0
     unchanged_count: int = 0
     failed_count: int = 0
     started_at: str
@@ -565,6 +649,39 @@ class ScanRunRecord(BaseModel):
     previous_captured_at: str | None = None
     current_captured_at: str | None = None
     error_details: str | None = None
+
+
+class ScanQueueJobRecord(BaseModel):
+    """Persisted scan queue job managed by the SQLite Scan Queue Manager."""
+
+    job_id: str
+    scan_id: str | None = None
+    site_id: str | None = None
+    page_id: str | None = None
+    target_id: str
+    url: str
+    job_type: Literal["scan", "scheduled_check", "manual_check"] = "scan"
+    status: QueueJobStatus = "pending"
+    priority: PagePriority = "medium"
+    attempt_count: int = 0
+    max_retries: int = 2
+    next_retry_at: str | None = None
+    error_details: str | None = None
+    created_at: str
+    started_at: str | None = None
+    completed_at: str | None = None
+    updated_at: str
+
+
+class ScanQueueSummaryResponse(BaseModel):
+    """Response payload for GET /api/queue."""
+
+    pending: int = 0
+    running: int = 0
+    completed: int = 0
+    failed: int = 0
+    retrying: int = 0
+    jobs: list[ScanQueueJobRecord] = Field(default_factory=list)
 
 
 class ScanPageResultRecord(BaseModel):
@@ -713,8 +830,15 @@ CREATE TABLE IF NOT EXISTS registered_sites (
     base_url TEXT NOT NULL UNIQUE,
     domain TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'registered',
+    sitemap_url TEXT,
+    crawl_depth INTEGER NOT NULL DEFAULT 3,
     max_pages INTEGER NOT NULL DEFAULT 25,
     monitor_interval_seconds INTEGER NOT NULL DEFAULT 40,
+    monitoring_scope TEXT NOT NULL DEFAULT 'same_domain',
+    query_param_rules_json TEXT NOT NULL DEFAULT '{"mode":"default","params":[]}',
+    discover_api_endpoints INTEGER NOT NULL DEFAULT 0,
+    auth_config_json TEXT,
+    api_endpoints_json TEXT NOT NULL DEFAULT '[]',
     allow_private_urls INTEGER,
     discovery_started_at TEXT,
     discovery_completed_at TEXT,
@@ -727,12 +851,19 @@ CREATE TABLE IF NOT EXISTS discovered_pages (
     page_id TEXT PRIMARY KEY,
     site_id TEXT NOT NULL,
     url TEXT NOT NULL,
+    original_url TEXT NOT NULL DEFAULT '',
+    canonical_url TEXT,
     title TEXT NOT NULL DEFAULT '',
     crawl_depth INTEGER NOT NULL DEFAULT 0,
     priority TEXT NOT NULL DEFAULT 'medium',
+    page_category TEXT NOT NULL DEFAULT 'Other / Unknown',
+    discovery_source TEXT NOT NULL DEFAULT 'internal_link',
     discovery_status TEXT NOT NULL DEFAULT 'discovered',
+    monitoring_status TEXT NOT NULL DEFAULT 'discovered',
     http_status INTEGER,
     error_details TEXT,
+    last_successful_scan_at TEXT,
+    last_scan_error TEXT,
     monitor_target_id TEXT,
     discovered_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -866,15 +997,22 @@ CREATE TABLE IF NOT EXISTS scan_runs (
     scan_id TEXT PRIMARY KEY,
     scan_number INTEGER NOT NULL,
     site_id TEXT,
+    target_id TEXT,
     url TEXT NOT NULL,
     max_pages INTEGER NOT NULL DEFAULT 10,
     compare_against TEXT NOT NULL DEFAULT 'previous_scan',
     include_summary INTEGER NOT NULL DEFAULT 1,
     include_screenshots INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'running',
+    scan_status TEXT NOT NULL DEFAULT 'running',
+    is_baseline INTEGER NOT NULL DEFAULT 0,
+    previous_scan_id TEXT,
+    previous_scan_number INTEGER,
+    baseline_scan_id TEXT,
     baseline_description TEXT NOT NULL DEFAULT '',
     pages_scanned INTEGER NOT NULL DEFAULT 0,
     changed_count INTEGER NOT NULL DEFAULT 0,
+    change_count INTEGER NOT NULL DEFAULT 0,
     unchanged_count INTEGER NOT NULL DEFAULT 0,
     failed_count INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
@@ -886,6 +1024,35 @@ CREATE TABLE IF NOT EXISTS scan_runs (
 
 CREATE INDEX IF NOT EXISTS idx_scan_runs_number
     ON scan_runs(scan_number DESC);
+
+CREATE TABLE IF NOT EXISTS scan_queue (
+    job_id TEXT PRIMARY KEY,
+    scan_id TEXT,
+    site_id TEXT,
+    page_id TEXT,
+    target_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    job_type TEXT NOT NULL DEFAULT 'scan',
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 2,
+    next_retry_at TEXT,
+    error_details TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(site_id) REFERENCES registered_sites(site_id) ON DELETE CASCADE,
+    FOREIGN KEY(target_id) REFERENCES monitor_targets(target_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_queue_status_priority
+    ON scan_queue(status, next_retry_at, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_scan_queue_target_status
+    ON scan_queue(target_id, status);
+CREATE INDEX IF NOT EXISTS idx_scan_queue_scan_id
+    ON scan_queue(scan_id, status);
 
 CREATE TABLE IF NOT EXISTS scan_page_results (
     result_id TEXT PRIMARY KEY,
@@ -975,9 +1142,32 @@ class MonitorStorage:
                 conn.execute("ALTER TABLE monitor_targets ADD COLUMN active_baseline_version INTEGER;")
             if "priority" not in target_cols:
                 conn.execute("ALTER TABLE monitor_targets ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';")
+            site_cols = {r["name"] for r in conn.execute("PRAGMA table_info(registered_sites)").fetchall()}
+            for col_name, col_ddl in (
+                ("sitemap_url", "TEXT"),
+                ("crawl_depth", "INTEGER NOT NULL DEFAULT 3"),
+                ("monitoring_scope", "TEXT NOT NULL DEFAULT 'same_domain'"),
+                ("query_param_rules_json", 'TEXT NOT NULL DEFAULT \'{"mode":"default","params":[]}\''),
+                ("discover_api_endpoints", "INTEGER NOT NULL DEFAULT 0"),
+                ("auth_config_json", "TEXT"),
+                ("api_endpoints_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in site_cols:
+                    conn.execute(f"ALTER TABLE registered_sites ADD COLUMN {col_name} {col_ddl};")
+
             dp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(discovered_pages)").fetchall()}
-            if "priority" not in dp_cols:
-                conn.execute("ALTER TABLE discovered_pages ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';")
+            for col_name, col_ddl in (
+                ("priority", "TEXT NOT NULL DEFAULT 'medium'"),
+                ("original_url", "TEXT NOT NULL DEFAULT ''"),
+                ("canonical_url", "TEXT"),
+                ("page_category", "TEXT NOT NULL DEFAULT 'Other / Unknown'"),
+                ("discovery_source", "TEXT NOT NULL DEFAULT 'internal_link'"),
+                ("monitoring_status", "TEXT NOT NULL DEFAULT 'discovered'"),
+                ("last_successful_scan_at", "TEXT"),
+                ("last_scan_error", "TEXT"),
+            ):
+                if col_name not in dp_cols:
+                    conn.execute(f"ALTER TABLE discovered_pages ADD COLUMN {col_name} {col_ddl};")
             event_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_events)").fetchall()}
             if "evidence_status" not in event_cols:
                 conn.execute("ALTER TABLE change_events ADD COLUMN evidence_status TEXT NOT NULL DEFAULT 'none';")
@@ -1004,6 +1194,13 @@ class MonitorStorage:
                     conn.execute(f"ALTER TABLE monitor_checks ADD COLUMN {col_name} {col_ddl};")
             scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_runs)").fetchall()}
             for col_name, col_ddl in (
+                ("target_id", "TEXT"),
+                ("scan_status", "TEXT NOT NULL DEFAULT 'running'"),
+                ("is_baseline", "INTEGER NOT NULL DEFAULT 0"),
+                ("previous_scan_id", "TEXT"),
+                ("previous_scan_number", "INTEGER"),
+                ("baseline_scan_id", "TEXT"),
+                ("change_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("previous_captured_at", "TEXT"),
                 ("current_captured_at", "TEXT"),
             ):
@@ -1018,6 +1215,20 @@ class MonitorStorage:
             ):
                 if col_name not in scan_page_cols:
                     conn.execute(f"ALTER TABLE scan_page_results ADD COLUMN {col_name} {col_ddl};")
+
+            # Create indexes that depend on migrated columns only after ALTER TABLE statements finish.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_discovered_pages_category_status "
+                "ON discovered_pages(site_id, page_category, monitoring_status);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scan_runs_site_number "
+                "ON scan_runs(site_id, scan_number DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scan_runs_status "
+                "ON scan_runs(status, started_at DESC);"
+            )
 
     def _to_portable_path(self, path: Path) -> str:
         try:
@@ -1612,15 +1823,34 @@ class MonitorStorage:
         row: sqlite3.Row,
         counts: tuple[int, int, int] = (0, 0, 0),
     ) -> RegisteredSite:
+        keys = row.keys()
         allow_priv = row["allow_private_urls"]
+        auth_raw = row["auth_config_json"] if "auth_config_json" in keys else None
+        qrules_raw = row["query_param_rules_json"] if "query_param_rules_json" in keys else None
+        api_raw = row["api_endpoints_json"] if "api_endpoints_json" in keys else None
         return RegisteredSite(
             site_id=row["site_id"],
             name=row["name"],
             base_url=row["base_url"],
             domain=row["domain"],
             status=row["status"],
+            sitemap_url=row["sitemap_url"] if "sitemap_url" in keys else None,
+            crawl_depth=int(row["crawl_depth"]) if "crawl_depth" in keys and row["crawl_depth"] is not None else 3,
             max_pages=int(row["max_pages"]),
             monitor_interval_seconds=int(row["monitor_interval_seconds"]),
+            monitoring_scope=(
+                row["monitoring_scope"]
+                if "monitoring_scope" in keys and row["monitoring_scope"]
+                else "same_domain"
+            ),
+            query_param_rules=_parse_json(qrules_raw, {"mode": "default", "params": []}),
+            discover_api_endpoints=(
+                bool(row["discover_api_endpoints"])
+                if "discover_api_endpoints" in keys and row["discover_api_endpoints"] is not None
+                else False
+            ),
+            has_auth_config=bool(auth_raw and auth_raw not in {"null", "{}"}),
+            api_endpoints=_parse_json(api_raw, []),
             allow_private_urls=None if allow_priv is None else bool(allow_priv),
             pages_discovered=counts[0],
             pages_failed=counts[1],
@@ -1638,12 +1868,37 @@ class MonitorStorage:
             page_id=row["page_id"],
             site_id=row["site_id"],
             url=row["url"],
+            original_url=(
+                row["original_url"]
+                if "original_url" in keys and row["original_url"]
+                else row["url"]
+            ),
+            canonical_url=row["canonical_url"] if "canonical_url" in keys else None,
             title=row["title"],
             crawl_depth=int(row["crawl_depth"]),
             priority=row["priority"] if "priority" in keys and row["priority"] else "medium",
+            page_category=(
+                row["page_category"]
+                if "page_category" in keys and row["page_category"]
+                else "Other / Unknown"
+            ),
+            discovery_source=(
+                row["discovery_source"]
+                if "discovery_source" in keys and row["discovery_source"]
+                else "internal_link"
+            ),
             discovery_status=row["discovery_status"],
+            monitoring_status=(
+                row["monitoring_status"]
+                if "monitoring_status" in keys and row["monitoring_status"]
+                else ("failed" if row["discovery_status"] == "failed" else "discovered")
+            ),
             http_status=row["http_status"],
             error_details=row["error_details"],
+            last_successful_scan_at=(
+                row["last_successful_scan_at"] if "last_successful_scan_at" in keys else None
+            ),
+            last_scan_error=row["last_scan_error"] if "last_scan_error" in keys else None,
             monitor_target_id=row["monitor_target_id"],
             discovered_at=row["discovered_at"],
             updated_at=row["updated_at"],
@@ -1658,15 +1913,21 @@ class MonitorStorage:
             else request.allow_private_urls
         )
         validated_url = validate_http_url(request.url, allow_private=allow_private)
-        base_url = normalize_http_url(validated_url)
+        base_url = normalize_http_url(validated_url, query_param_rules=request.query_param_rules)
         if not base_url:
             raise ValueError(f"Invalid HTTP/HTTPS URL '{request.url}'.")
+
+        validated_sitemap: str | None = None
+        if request.sitemap_url:
+            validated_sitemap = validate_http_url(request.sitemap_url, allow_private=allow_private)
 
         domain = sanitize_domain(base_url)
         name = (request.name or domain).strip() or domain
         now = utc_now_iso()
         site_id = str(uuid.uuid4())
         allow_priv_db = None if request.allow_private_urls is None else int(request.allow_private_urls)
+        qrules_json = json.dumps(request.query_param_rules or {"mode": "default", "params": []})
+        auth_json = json.dumps(request.auth_config) if request.auth_config else None
 
         try:
             with closing(self._connect()) as conn, conn:
@@ -1680,17 +1941,25 @@ class MonitorStorage:
                     """
                     INSERT INTO registered_sites (
                         site_id, name, base_url, domain, status,
-                        max_pages, monitor_interval_seconds, allow_private_urls,
+                        sitemap_url, crawl_depth, max_pages, monitor_interval_seconds,
+                        monitoring_scope, query_param_rules_json, discover_api_endpoints,
+                        auth_config_json, api_endpoints_json, allow_private_urls,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
                     """,
                     (
                         site_id,
                         name,
                         base_url,
                         domain,
+                        validated_sitemap,
+                        request.crawl_depth,
                         request.max_pages,
                         request.monitor_interval_seconds,
+                        request.monitoring_scope,
+                        qrules_json,
+                        int(request.discover_api_endpoints),
+                        auth_json,
                         allow_priv_db,
                         now,
                         now,
@@ -1702,6 +1971,86 @@ class MonitorStorage:
         stored = self.get_site(site_id)
         assert stored is not None
         return stored
+
+    def get_site_auth_config(self, site_id: str) -> dict[str, Any] | None:
+        """Fetch raw optional auth_config JSON for internal crawler/check use."""
+        self.init_db()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT auth_config_json FROM registered_sites WHERE site_id = ?",
+                (site_id,),
+            ).fetchone()
+        if row is None or not row["auth_config_json"]:
+            return None
+        parsed = _parse_json(row["auth_config_json"], None)
+        return parsed if isinstance(parsed, dict) else None
+
+    def update_site_config(
+        self,
+        site_id: str,
+        payload: SiteConfigUpdateRequest,
+    ) -> RegisteredSite | None:
+        """Update centralized configuration on an existing registered website."""
+        existing = self.get_site(site_id)
+        if existing is None:
+            return None
+        allow_private = (
+            self.settings.allow_private_urls
+            if existing.allow_private_urls is None
+            else existing.allow_private_urls
+        )
+        updates: list[str] = []
+        params: list[Any] = []
+        if payload.name is not None and payload.name.strip():
+            updates.append("name = ?")
+            params.append(payload.name.strip())
+        if payload.sitemap_url is not None:
+            cleaned_sm = payload.sitemap_url.strip()
+            if cleaned_sm:
+                cleaned_sm = validate_http_url(cleaned_sm, allow_private=allow_private)
+            updates.append("sitemap_url = ?")
+            params.append(cleaned_sm or None)
+        if payload.crawl_depth is not None:
+            updates.append("crawl_depth = ?")
+            params.append(payload.crawl_depth)
+        if payload.max_pages is not None:
+            updates.append("max_pages = ?")
+            params.append(payload.max_pages)
+        if payload.monitor_interval_seconds is not None:
+            updates.append("monitor_interval_seconds = ?")
+            params.append(payload.monitor_interval_seconds)
+        if payload.monitoring_scope is not None:
+            updates.append("monitoring_scope = ?")
+            params.append(payload.monitoring_scope)
+        if payload.query_param_rules is not None:
+            updates.append("query_param_rules_json = ?")
+            params.append(json.dumps(payload.query_param_rules))
+        if payload.discover_api_endpoints is not None:
+            updates.append("discover_api_endpoints = ?")
+            params.append(int(payload.discover_api_endpoints))
+        if payload.auth_config is not None:
+            updates.append("auth_config_json = ?")
+            params.append(json.dumps(payload.auth_config) if payload.auth_config else None)
+        if not updates:
+            return existing
+        updates.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(site_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                f"UPDATE registered_sites SET {', '.join(updates)} WHERE site_id = ?",
+                tuple(params),
+            )
+        return self.get_site(site_id)
+
+    def save_site_api_endpoints(self, site_id: str, endpoints: list[dict[str, Any]]) -> None:
+        """Persist discovered public JSON API endpoint metadata on a registered website."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE registered_sites SET api_endpoints_json = ?, updated_at = ? WHERE site_id = ?",
+                (json.dumps(endpoints[:50], ensure_ascii=False), utc_now_iso(), site_id),
+            )
 
     def get_site(self, site_id: str) -> RegisteredSite | None:
         """Fetch a registered website and its page counts by ID."""
@@ -1730,8 +2079,12 @@ class MonitorStorage:
         site_id: str,
         *,
         status: SiteStatus,
+        sitemap_url: str | None = None,
+        crawl_depth: int | None = None,
         max_pages: int | None = None,
         monitor_interval_seconds: int | None = None,
+        monitoring_scope: MonitoringScope | None = None,
+        discover_api_endpoints: bool | None = None,
         discovery_started_at: str | None = None,
         discovery_completed_at: str | None = None,
         discovery_error: str | None = None,
@@ -1743,8 +2096,12 @@ class MonitorStorage:
                 """
                 UPDATE registered_sites
                 SET status = ?,
+                    sitemap_url = COALESCE(?, sitemap_url),
+                    crawl_depth = COALESCE(?, crawl_depth),
                     max_pages = COALESCE(?, max_pages),
                     monitor_interval_seconds = COALESCE(?, monitor_interval_seconds),
+                    monitoring_scope = COALESCE(?, monitoring_scope),
+                    discover_api_endpoints = COALESCE(?, discover_api_endpoints),
                     discovery_started_at = COALESCE(?, discovery_started_at),
                     discovery_completed_at = ?,
                     discovery_error = ?,
@@ -1753,8 +2110,12 @@ class MonitorStorage:
                 """,
                 (
                     status,
+                    sitemap_url,
+                    crawl_depth,
                     max_pages,
                     monitor_interval_seconds,
+                    monitoring_scope,
+                    int(discover_api_endpoints) if discover_api_endpoints is not None else None,
                     discovery_started_at,
                     discovery_completed_at,
                     discovery_error,
@@ -1772,15 +2133,29 @@ class MonitorStorage:
         crawl_depth: int,
         discovery_status: PageDiscoveryStatus,
         priority: PagePriority = "medium",
+        original_url: str | None = None,
+        canonical_url: str | None = None,
+        page_category: PageCategory = "Other / Unknown",
+        discovery_source: DiscoverySource = "internal_link",
+        monitoring_status: PageMonitoringStatus | None = None,
         http_status: int | None = None,
         error_details: str | None = None,
         monitor_target_id: str | None = None,
+        query_param_rules: dict[str, Any] | None = None,
     ) -> DiscoveredPageRecord:
         """Insert or update a normalized discovered page for a site without creating duplicates."""
         self.init_db()
-        normalized_url = normalize_http_url(url) or url.strip()
+        normalized_url = (
+            normalize_http_url(url, query_param_rules=query_param_rules) or url.strip()
+        )
+        orig = (original_url or url).strip() or normalized_url
         now = utc_now_iso()
         clean_title = (title or "").strip()
+        resolved_mon_status: PageMonitoringStatus = monitoring_status or (
+            "failed"
+            if discovery_status == "failed"
+            else ("pending" if monitor_target_id else "discovered")
+        )
 
         with closing(self._connect()) as conn, conn:
             existing = conn.execute(
@@ -1792,19 +2167,25 @@ class MonitorStorage:
                 conn.execute(
                     """
                     INSERT INTO discovered_pages (
-                        page_id, site_id, url, title, crawl_depth, priority,
-                        discovery_status, http_status, error_details,
+                        page_id, site_id, url, original_url, canonical_url, title,
+                        crawl_depth, priority, page_category, discovery_source,
+                        discovery_status, monitoring_status, http_status, error_details,
                         monitor_target_id, discovered_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         page_id,
                         site_id,
                         normalized_url,
+                        orig,
+                        canonical_url,
                         clean_title,
                         crawl_depth,
                         priority,
+                        page_category,
+                        discovery_source,
                         discovery_status,
+                        resolved_mon_status,
                         http_status,
                         error_details,
                         monitor_target_id,
@@ -1814,13 +2195,32 @@ class MonitorStorage:
                 )
             else:
                 page_id = existing["page_id"]
+                existing_mon = (
+                    existing["monitoring_status"]
+                    if "monitoring_status" in existing.keys() and existing["monitoring_status"]
+                    else "discovered"
+                )
+                next_mon = (
+                    "failed"
+                    if discovery_status == "failed"
+                    else (
+                        "monitored"
+                        if existing_mon == "monitored"
+                        else (monitoring_status or ("pending" if monitor_target_id else existing_mon))
+                    )
+                )
                 conn.execute(
                     """
                     UPDATE discovered_pages
                     SET title = ?,
+                        original_url = CASE WHEN original_url = '' THEN ? ELSE original_url END,
+                        canonical_url = COALESCE(?, canonical_url),
                         crawl_depth = MIN(crawl_depth, ?),
                         priority = ?,
+                        page_category = CASE WHEN ? != 'Other / Unknown' THEN ? ELSE page_category END,
+                        discovery_source = COALESCE(NULLIF(discovery_source, ''), ?),
                         discovery_status = ?,
+                        monitoring_status = ?,
                         http_status = ?,
                         error_details = ?,
                         monitor_target_id = COALESCE(?, monitor_target_id),
@@ -1829,9 +2229,15 @@ class MonitorStorage:
                     """,
                     (
                         clean_title or existing["title"],
+                        orig,
+                        canonical_url,
                         crawl_depth,
                         priority,
+                        page_category,
+                        page_category,
+                        discovery_source,
                         discovery_status,
+                        next_mon,
                         http_status,
                         error_details,
                         monitor_target_id,
@@ -1845,6 +2251,49 @@ class MonitorStorage:
             ).fetchone()
         assert row is not None
         return self._row_to_discovered_page(row)
+
+    def update_page_monitoring_outcome(
+        self,
+        *,
+        target_id: str,
+        monitoring_status: PageMonitoringStatus,
+        last_successful_scan_at: str | None = None,
+        last_scan_error: str | None = None,
+        clear_error: bool = False,
+    ) -> None:
+        """Update discovered_pages inventory status after a monitoring check completes or fails."""
+        self.init_db()
+        with closing(self._connect()) as conn, conn:
+            if clear_error:
+                conn.execute(
+                    """
+                    UPDATE discovered_pages
+                    SET monitoring_status = ?,
+                        last_successful_scan_at = COALESCE(?, last_successful_scan_at),
+                        last_scan_error = NULL,
+                        updated_at = ?
+                    WHERE monitor_target_id = ?
+                    """,
+                    (monitoring_status, last_successful_scan_at, utc_now_iso(), target_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE discovered_pages
+                    SET monitoring_status = ?,
+                        last_successful_scan_at = COALESCE(?, last_successful_scan_at),
+                        last_scan_error = COALESCE(?, last_scan_error),
+                        updated_at = ?
+                    WHERE monitor_target_id = ?
+                    """,
+                    (
+                        monitoring_status,
+                        last_successful_scan_at,
+                        last_scan_error,
+                        utc_now_iso(),
+                        target_id,
+                    ),
+                )
 
     def list_discovered_pages(self, site_id: str) -> list[DiscoveredPageRecord]:
         """List discovered pages for a website ordered by priority, crawl depth, and discovery time."""
@@ -2601,6 +3050,8 @@ class MonitorStorage:
         *,
         site_id: str | None = None,
         discovery_status: PageDiscoveryStatus | None = None,
+        page_category: PageCategory | None = None,
+        monitoring_status: PageMonitoringStatus | None = None,
         search: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -2615,6 +3066,12 @@ class MonitorStorage:
         if discovery_status is not None:
             clauses.append("dp.discovery_status = ?")
             params.append(discovery_status)
+        if page_category is not None:
+            clauses.append("dp.page_category = ?")
+            params.append(page_category)
+        if monitoring_status is not None:
+            clauses.append("dp.monitoring_status = ?")
+            params.append(monitoring_status)
         if search and search.strip():
             like = f"%{search.strip()}%"
             clauses.append("(dp.url LIKE ? OR dp.title LIKE ? OR rs.name LIKE ?)")
@@ -2697,12 +3154,37 @@ class MonitorStorage:
                 site_name=row["site_name"],
                 site_base_url=row["site_base_url"],
                 url=row["url"],
+                original_url=(
+                    row["original_url"]
+                    if "original_url" in row.keys() and row["original_url"]
+                    else row["url"]
+                ),
+                canonical_url=row["canonical_url"] if "canonical_url" in row.keys() else None,
                 title=row["title"],
                 crawl_depth=int(row["crawl_depth"]),
                 priority=row["priority"] if "priority" in row.keys() and row["priority"] else "medium",
+                page_category=(
+                    row["page_category"]
+                    if "page_category" in row.keys() and row["page_category"]
+                    else "Other / Unknown"
+                ),
+                discovery_source=(
+                    row["discovery_source"]
+                    if "discovery_source" in row.keys() and row["discovery_source"]
+                    else "internal_link"
+                ),
                 discovery_status=row["discovery_status"],
+                monitoring_status=(
+                    row["monitoring_status"]
+                    if "monitoring_status" in row.keys() and row["monitoring_status"]
+                    else ("failed" if row["discovery_status"] == "failed" else "discovered")
+                ),
                 http_status=row["http_status"],
                 error_details=row["error_details"],
+                last_successful_scan_at=(
+                    row["last_successful_scan_at"] if "last_successful_scan_at" in row.keys() else None
+                ),
+                last_scan_error=row["last_scan_error"] if "last_scan_error" in row.keys() else None,
                 monitor_target_id=row["monitor_target_id"],
                 monitoring_enabled=bool(row["monitoring_enabled"]) if row["monitoring_enabled"] is not None else False,
                 interval_seconds=row["interval_seconds"],
@@ -3105,6 +3587,7 @@ class MonitorStorage:
             del_evidence = conn.execute("DELETE FROM change_evidence").rowcount
             del_events = conn.execute("DELETE FROM change_events").rowcount
             del_scan_pages = conn.execute("DELETE FROM scan_page_results").rowcount
+            conn.execute("DELETE FROM scan_queue")
             del_scans = conn.execute("DELETE FROM scan_runs").rowcount
             del_snapshots = conn.execute("DELETE FROM page_snapshots").rowcount
             del_versions = conn.execute("DELETE FROM monitor_versions").rowcount
@@ -3170,19 +3653,58 @@ class MonitorStorage:
 
     def _row_to_scan_run(self, row: sqlite3.Row) -> ScanRunRecord:
         keys = row.keys()
+        raw_status = row["status"]
+        changed_count = int(row["changed_count"] or 0)
+        raw_change_count = (
+            int(row["change_count"] or 0)
+            if "change_count" in keys and row["change_count"] is not None
+            else 0
+        )
+        change_count = raw_change_count if raw_change_count > 0 else changed_count
+        baseline_desc = row["baseline_description"] or ""
+        raw_scan_status = row["scan_status"] if "scan_status" in keys and row["scan_status"] else None
+        if raw_scan_status is None or (raw_status != "running" and raw_scan_status == "running"):
+            if raw_status == "failed":
+                derived_scan_status: ScanOutcomeStatus = "failed"
+            elif changed_count > 0:
+                derived_scan_status = "changed"
+            elif baseline_desc == "Initial baseline created":
+                derived_scan_status = "initial_baseline"
+            elif raw_status == "completed":
+                derived_scan_status = "no_changes"
+            else:
+                derived_scan_status = "running"
+        else:
+            derived_scan_status = raw_scan_status
+        is_baseline = (
+            bool(row["is_baseline"])
+            if "is_baseline" in keys and row["is_baseline"] is not None
+            else (derived_scan_status == "initial_baseline")
+        )
         return ScanRunRecord(
             scan_id=row["scan_id"],
             scan_number=int(row["scan_number"]),
             site_id=row["site_id"],
+            target_id=row["target_id"] if "target_id" in keys else None,
             url=row["url"],
             max_pages=int(row["max_pages"]),
             compare_against=row["compare_against"],
             include_summary=bool(row["include_summary"]),
             include_screenshots=bool(row["include_screenshots"]),
-            status=row["status"],
-            baseline_description=row["baseline_description"] or "",
+            status=raw_status,
+            scan_status=derived_scan_status,
+            is_baseline=is_baseline,
+            previous_scan_id=row["previous_scan_id"] if "previous_scan_id" in keys else None,
+            previous_scan_number=(
+                int(row["previous_scan_number"])
+                if "previous_scan_number" in keys and row["previous_scan_number"] is not None
+                else None
+            ),
+            baseline_scan_id=row["baseline_scan_id"] if "baseline_scan_id" in keys else None,
+            baseline_description=baseline_desc,
             pages_scanned=int(row["pages_scanned"] or 0),
-            changed_count=int(row["changed_count"] or 0),
+            changed_count=changed_count,
+            change_count=change_count,
             unchanged_count=int(row["unchanged_count"] or 0),
             failed_count=int(row["failed_count"] or 0),
             started_at=row["started_at"],
@@ -3227,15 +3749,82 @@ class MonitorStorage:
             detected_at=row["detected_at"],
         )
 
+    def get_latest_successful_scan(
+        self,
+        *,
+        site_id: str | None = None,
+        url: str | None = None,
+        before_scan_number: int | None = None,
+    ) -> ScanRunRecord | None:
+        """Return the most recent completed successful scan for a website/URL."""
+        self.init_db()
+        clauses = ["status = 'completed'", "pages_scanned > failed_count"]
+        params: list[Any] = []
+        if site_id and url:
+            clauses.append("(site_id = ? OR url = ?)")
+            params.extend([site_id, url])
+        elif site_id:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        elif url:
+            clauses.append("url = ?")
+            params.append(url)
+        if before_scan_number is not None:
+            clauses.append("scan_number < ?")
+            params.append(before_scan_number)
+
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM scan_runs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY scan_number DESC
+                LIMIT 1
+                """,
+                tuple(params),
+            ).fetchone()
+        return self._row_to_scan_run(row) if row is not None else None
+
+    def site_has_snapshots(
+        self,
+        *,
+        site_id: str | None = None,
+        url: str | None = None,
+    ) -> bool:
+        """Return True if any page snapshots already exist for the given site or URL."""
+        self.init_db()
+        norm_url = normalize_http_url(url) or url if url else None
+        with closing(self._connect()) as conn:
+            if site_id:
+                row = conn.execute(
+                    "SELECT 1 FROM page_snapshots WHERE site_id = ? LIMIT 1",
+                    (site_id,),
+                ).fetchone()
+                if row is not None:
+                    return True
+            if norm_url:
+                row = conn.execute(
+                    "SELECT 1 FROM page_snapshots WHERE url = ? OR final_url = ? LIMIT 1",
+                    (norm_url, norm_url),
+                ).fetchone()
+                if row is not None:
+                    return True
+        return False
+
     def create_scan_run(
         self,
         *,
         url: str,
         max_pages: int,
-        compare_against: ScanCompareMode,
-        include_summary: bool,
-        include_screenshots: bool,
+        compare_against: ScanCompareMode = "previous_scan",
+        include_summary: bool = True,
+        include_screenshots: bool = True,
         site_id: str | None = None,
+        target_id: str | None = None,
+        is_baseline: bool = False,
+        previous_scan_id: str | None = None,
+        previous_scan_number: int | None = None,
+        baseline_scan_id: str | None = None,
         baseline_description: str = "",
     ) -> ScanRunRecord:
         """Create a new scan run entry with sequential scan_number."""
@@ -3248,21 +3837,27 @@ class MonitorStorage:
             conn.execute(
                 """
                 INSERT INTO scan_runs (
-                    scan_id, scan_number, site_id, url, max_pages, compare_against,
-                    include_summary, include_screenshots, status, baseline_description,
-                    pages_scanned, changed_count, unchanged_count, failed_count,
-                    started_at, completed_at, error_details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, 0, ?, NULL, NULL)
+                    scan_id, scan_number, site_id, target_id, url, max_pages, compare_against,
+                    include_summary, include_screenshots, status, scan_status, is_baseline,
+                    previous_scan_id, previous_scan_number, baseline_scan_id,
+                    baseline_description, pages_scanned, changed_count, change_count,
+                    unchanged_count, failed_count, started_at, completed_at, error_details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'running', ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, NULL, NULL)
                 """,
                 (
                     scan_id,
                     scan_number,
                     site_id,
+                    target_id,
                     url,
                     max_pages,
                     compare_against,
                     int(include_summary),
                     int(include_screenshots),
+                    int(is_baseline),
+                    previous_scan_id,
+                    previous_scan_number,
+                    baseline_scan_id,
                     baseline_description,
                     started_at,
                 ),
@@ -3276,10 +3871,17 @@ class MonitorStorage:
         scan_id: str,
         *,
         site_id: str | None = None,
+        target_id: str | None = None,
         status: ScanRunStatus | None = None,
+        scan_status: ScanOutcomeStatus | None = None,
+        is_baseline: bool | None = None,
+        previous_scan_id: str | None = None,
+        previous_scan_number: int | None = None,
+        baseline_scan_id: str | None = None,
         baseline_description: str | None = None,
         pages_scanned: int | None = None,
         changed_count: int | None = None,
+        change_count: int | None = None,
         unchanged_count: int | None = None,
         failed_count: int | None = None,
         completed_at: str | None = None,
@@ -3293,10 +3895,17 @@ class MonitorStorage:
         params: list[Any] = []
         for col, val in (
             ("site_id", site_id),
+            ("target_id", target_id),
             ("status", status),
+            ("scan_status", scan_status),
+            ("is_baseline", int(is_baseline) if is_baseline is not None else None),
+            ("previous_scan_id", previous_scan_id),
+            ("previous_scan_number", previous_scan_number),
+            ("baseline_scan_id", baseline_scan_id),
             ("baseline_description", baseline_description),
             ("pages_scanned", pages_scanned),
             ("changed_count", changed_count),
+            ("change_count", change_count),
             ("unchanged_count", unchanged_count),
             ("failed_count", failed_count),
             ("completed_at", completed_at),
@@ -3394,14 +4003,25 @@ class MonitorStorage:
             )
         return item
 
-    def list_scan_runs(self, limit: int = 50) -> list[ScanRunRecord]:
-        """List scan runs ordered newest first."""
+    def list_scan_runs(
+        self,
+        *,
+        site_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ScanRunRecord]:
+        """List scan runs ordered newest first, optionally filtered by website."""
         self.init_db()
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT * FROM scan_runs ORDER BY scan_number DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if site_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM scan_runs WHERE site_id = ? ORDER BY scan_number DESC LIMIT ?",
+                    (site_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM scan_runs ORDER BY scan_number DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [self._row_to_scan_run(r) for r in rows]
 
     def get_scan_run(self, scan_id: str) -> ScanRunRecord | None:
@@ -3442,3 +4062,388 @@ class MonitorStorage:
         with closing(self._connect()) as conn, conn:
             cur = conn.execute("DELETE FROM scan_runs WHERE scan_id = ?", (scan_id,))
             return (cur.rowcount or 0) > 0
+
+    def _row_to_scan_queue_job(self, row: sqlite3.Row) -> ScanQueueJobRecord:
+        return ScanQueueJobRecord(
+            job_id=row["job_id"],
+            scan_id=row["scan_id"],
+            site_id=row["site_id"],
+            page_id=row["page_id"],
+            target_id=row["target_id"],
+            url=row["url"],
+            job_type=row["job_type"],
+            status=row["status"],
+            priority=row["priority"],
+            attempt_count=int(row["attempt_count"] or 0),
+            max_retries=int(row["max_retries"] or 0),
+            next_retry_at=row["next_retry_at"],
+            error_details=row["error_details"],
+            created_at=row["created_at"],
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def enqueue_scan_job(
+        self,
+        *,
+        target_id: str,
+        url: str,
+        site_id: str | None = None,
+        page_id: str | None = None,
+        scan_id: str | None = None,
+        job_type: Literal["scan", "scheduled_check", "manual_check"] = "scan",
+        priority: PagePriority = "medium",
+        max_retries: int = 2,
+    ) -> tuple[ScanQueueJobRecord, bool]:
+        """Enqueue a page monitoring job if no active pending/running job already exists for it."""
+        self.init_db()
+        now = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            if scan_id is not None:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM scan_queue
+                    WHERE target_id = ? AND scan_id = ? AND status IN ('pending', 'running')
+                    LIMIT 1
+                    """,
+                    (target_id, scan_id),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM scan_queue
+                    WHERE target_id = ? AND scan_id IS NULL AND status IN ('pending', 'running')
+                    LIMIT 1
+                    """,
+                    (target_id,),
+                ).fetchone()
+            if existing is not None:
+                return self._row_to_scan_queue_job(existing), False
+
+            job_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO scan_queue (
+                    job_id, scan_id, site_id, page_id, target_id, url,
+                    job_type, status, priority, attempt_count, max_retries,
+                    next_retry_at, error_details, created_at, started_at, completed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, NULL, NULL, ?, NULL, NULL, ?)
+                """,
+                (
+                    job_id,
+                    scan_id,
+                    site_id,
+                    page_id,
+                    target_id,
+                    url,
+                    job_type,
+                    priority,
+                    max(0, max_retries),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_scan_queue_job(row), True
+
+    def claim_scan_job(self, job_id: str) -> ScanQueueJobRecord | None:
+        """Atomically transition a pending scan queue job to running and increment attempt_count."""
+        self.init_db()
+        now = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                UPDATE scan_queue
+                SET status = 'running',
+                    attempt_count = attempt_count + 1,
+                    started_at = COALESCE(started_at, ?),
+                    updated_at = ?
+                WHERE job_id = ? AND status = 'pending'
+                """,
+                (now, now, job_id),
+            )
+            if (cur.rowcount or 0) == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scan_queue_job(row) if row is not None else None
+
+    def claim_next_due_queue_jobs(
+        self,
+        *,
+        limit: int = 2,
+        now_iso: str | None = None,
+        scan_id: str | None = None,
+    ) -> list[ScanQueueJobRecord]:
+        """Atomically claim up to `limit` pending due queue jobs ordered by priority and age."""
+        self.init_db()
+        cutoff = now_iso or utc_now_iso()
+        claimed: list[ScanQueueJobRecord] = []
+        with closing(self._connect()) as conn, conn:
+            clauses = ["status = 'pending'", "(next_retry_at IS NULL OR next_retry_at <= ?)"]
+            params: list[Any] = [cutoff]
+            if scan_id is not None:
+                clauses.append("scan_id = ?")
+                params.append(scan_id)
+            rows = conn.execute(
+                f"""
+                SELECT job_id FROM scan_queue
+                WHERE {' AND '.join(clauses)}
+                ORDER BY
+                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    created_at ASC
+                LIMIT ?
+                """,
+                tuple([*params, max(1, limit)]),
+            ).fetchall()
+            for r in rows:
+                cur = conn.execute(
+                    """
+                    UPDATE scan_queue
+                    SET status = 'running',
+                        attempt_count = attempt_count + 1,
+                        started_at = COALESCE(started_at, ?),
+                        updated_at = ?
+                    WHERE job_id = ? AND status = 'pending'
+                    """,
+                    (cutoff, cutoff, r["job_id"]),
+                )
+                if (cur.rowcount or 0) > 0:
+                    job_row = conn.execute(
+                        "SELECT * FROM scan_queue WHERE job_id = ?",
+                        (r["job_id"],),
+                    ).fetchone()
+                    if job_row is not None:
+                        claimed.append(self._row_to_scan_queue_job(job_row))
+        return claimed
+
+    def complete_scan_job(self, job_id: str) -> ScanQueueJobRecord | None:
+        """Mark a running scan queue job completed."""
+        self.init_db()
+        now = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE scan_queue
+                SET status = 'completed',
+                    completed_at = ?,
+                    next_retry_at = NULL,
+                    error_details = NULL,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (now, now, job_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scan_queue_job(row) if row is not None else None
+
+    def fail_or_retry_scan_job(
+        self,
+        job_id: str,
+        error_details: str,
+        *,
+        retryable: bool = True,
+        retry_delay_seconds: float = 2.0,
+    ) -> ScanQueueJobRecord | None:
+        """Schedule a retry if attempts remain and error is transient, otherwise mark job failed."""
+        self.init_db()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempt_count"] or 0)
+            max_retries = int(row["max_retries"] or 0)
+            if retryable and attempts <= max_retries:
+                next_retry = (
+                    now_dt + timedelta(seconds=max(0.05, retry_delay_seconds))
+                ).isoformat()
+                conn.execute(
+                    """
+                    UPDATE scan_queue
+                    SET status = 'pending',
+                        next_retry_at = ?,
+                        error_details = ?,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (next_retry, error_details, now, job_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE scan_queue
+                    SET status = 'failed',
+                        completed_at = ?,
+                        next_retry_at = NULL,
+                        error_details = ?,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (now, error_details, now, job_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scan_queue_job(updated) if updated is not None else None
+
+    def recover_stale_running_jobs(self) -> dict[str, int]:
+        """Recover or mark stale running queue jobs, scans, and checks after unexpected app restart."""
+        self.init_db()
+        now = utc_now_iso()
+        recovered_requeued = 0
+        recovered_failed = 0
+        with closing(self._connect()) as conn, conn:
+            stale_jobs = conn.execute(
+                "SELECT job_id, attempt_count, max_retries FROM scan_queue WHERE status = 'running'"
+            ).fetchall()
+            for j in stale_jobs:
+                attempts = int(j["attempt_count"] or 0)
+                max_retries = int(j["max_retries"] or 0)
+                if attempts <= max_retries:
+                    conn.execute(
+                        """
+                        UPDATE scan_queue
+                        SET status = 'pending',
+                            next_retry_at = ?,
+                            error_details = 'Recovered after application restart; queued for retry.',
+                            updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (now, now, j["job_id"]),
+                    )
+                    recovered_requeued += 1
+                else:
+                    conn.execute(
+                        """
+                        UPDATE scan_queue
+                        SET status = 'failed',
+                            completed_at = ?,
+                            error_details = 'Aborted due to unexpected application restart.',
+                            updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (now, now, j["job_id"]),
+                    )
+                    recovered_failed += 1
+
+            stale_scans = conn.execute(
+                """
+                UPDATE scan_runs
+                SET status = 'failed',
+                    scan_status = 'failed',
+                    completed_at = ?,
+                    error_details = COALESCE(error_details, 'Scan interrupted by application restart.')
+                WHERE status = 'running'
+                """,
+                (now,),
+            ).rowcount or 0
+
+            stale_checks = conn.execute(
+                """
+                UPDATE monitor_checks
+                SET status = 'failed',
+                    execution_status = 'FAILED',
+                    completed_at = ?,
+                    error_details = COALESCE(error_details, 'Check interrupted by application restart.')
+                WHERE status IN ('pending', 'capturing', 'comparing')
+                """,
+                (now,),
+            ).rowcount or 0
+
+            stale_sites = conn.execute(
+                """
+                UPDATE registered_sites
+                SET status = 'failed',
+                    discovery_completed_at = ?,
+                    discovery_error = COALESCE(discovery_error, 'Discovery interrupted by application restart.'),
+                    updated_at = ?
+                WHERE status = 'discovering'
+                """,
+                (now, now),
+            ).rowcount or 0
+
+        return {
+            "requeued_jobs": recovered_requeued,
+            "failed_jobs": recovered_failed,
+            "failed_scans": int(stale_scans),
+            "failed_checks": int(stale_checks),
+            "failed_sites": int(stale_sites),
+        }
+
+    def list_scan_queue(
+        self,
+        *,
+        site_id: str | None = None,
+        scan_id: str | None = None,
+        status: QueueJobStatus | None = None,
+        limit: int = 100,
+    ) -> ScanQueueSummaryResponse:
+        """Return queue counts and recent queue jobs, optionally filtered by site or scan."""
+        self.init_db()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if site_id is not None:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        if scan_id is not None:
+            clauses.append("scan_id = ?")
+            params.append(scan_id)
+        where_all = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        list_clauses = list(clauses)
+        list_params = list(params)
+        if status is not None:
+            list_clauses.append("status = ?")
+            list_params.append(status)
+        where_list = f"WHERE {' AND '.join(list_clauses)}" if list_clauses else ""
+
+        with closing(self._connect()) as conn:
+            counts_row = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
+                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN status = 'pending' AND attempt_count > 0 THEN 1 ELSE 0 END) AS retrying
+                FROM scan_queue
+                {where_all}
+                """,
+                tuple(params),
+            ).fetchone()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM scan_queue
+                {where_list}
+                ORDER BY
+                    CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END ASC,
+                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    created_at DESC
+                LIMIT ?
+                """,
+                tuple([*list_params, limit]),
+            ).fetchall()
+
+        return ScanQueueSummaryResponse(
+            pending=int(counts_row["pending"] or 0) if counts_row else 0,
+            running=int(counts_row["running"] or 0) if counts_row else 0,
+            completed=int(counts_row["completed"] or 0) if counts_row else 0,
+            failed=int(counts_row["failed"] or 0) if counts_row else 0,
+            retrying=int(counts_row["retrying"] or 0) if counts_row else 0,
+            jobs=[self._row_to_scan_queue_job(r) for r in rows],
+        )

@@ -25,13 +25,18 @@ import type {
   MonitorVersionDetailResponse,
   MonitorVersionRecord,
   MonitorVersionsResponse,
+  PageCategory,
   PageComponentsResponse,
   PageDiscoveryStatus,
   PageHashesResponse,
+  PageMonitoringStatus,
   PageSnapshotRecord,
   PageSnapshotsHistoryResponse,
   PagesOverviewResponse,
+  QueueJobStatus,
   RegisteredSite,
+  ScanQueueSummaryResponse,
+  SiteConfigUpdatePayload,
   SiteDiscoveryPayload,
   SiteDiscoveryStatus,
   SiteListResponse,
@@ -245,6 +250,20 @@ export function fetchSite(siteId: string): Promise<RegisteredSite> {
   return requestMonitorJson<RegisteredSite>(`/api/sites/${encodeURIComponent(siteId)}`);
 }
 
+export function updateSiteConfig(
+  siteId: string,
+  payload: SiteConfigUpdatePayload
+): Promise<RegisteredSite> {
+  return requestMonitorJson<RegisteredSite>(
+    `/api/sites/${encodeURIComponent(siteId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
 export function startSiteDiscovery(
   siteId: string,
   payload?: SiteDiscoveryPayload
@@ -274,6 +293,8 @@ export function fetchSiteDiscoveryStatus(siteId: string): Promise<SiteDiscoveryS
 export function fetchPagesOverview(params?: {
   site_id?: string;
   discovery_status?: PageDiscoveryStatus;
+  page_category?: PageCategory;
+  monitoring_status?: PageMonitoringStatus;
   search?: string;
   limit?: number;
   offset?: number;
@@ -281,6 +302,8 @@ export function fetchPagesOverview(params?: {
   const qs = new URLSearchParams();
   if (params?.site_id) qs.set("site_id", params.site_id);
   if (params?.discovery_status) qs.set("discovery_status", params.discovery_status);
+  if (params?.page_category) qs.set("page_category", params.page_category);
+  if (params?.monitoring_status) qs.set("monitoring_status", params.monitoring_status);
   if (params?.search) qs.set("search", params.search);
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
   if (params?.offset !== undefined) qs.set("offset", String(params.offset));
@@ -465,8 +488,29 @@ export function restorePageBaseline(
   );
 }
 
-export function fetchScans(limit = 50): Promise<import("./types").ScanListResponse> {
-  return requestMonitorJson<import("./types").ScanListResponse>(`/api/scans?limit=${limit}`);
+export function fetchScans(
+  limit = 50,
+  siteId?: string
+): Promise<import("./types").ScanListResponse> {
+  const qs = new URLSearchParams();
+  qs.set("limit", String(limit));
+  if (siteId) qs.set("site_id", siteId);
+  return requestMonitorJson<import("./types").ScanListResponse>(`/api/scans?${qs.toString()}`);
+}
+
+export function fetchScanQueue(params?: {
+  site_id?: string;
+  scan_id?: string;
+  status?: QueueJobStatus;
+  limit?: number;
+}): Promise<ScanQueueSummaryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.site_id) qs.set("site_id", params.site_id);
+  if (params?.scan_id) qs.set("scan_id", params.scan_id);
+  if (params?.status) qs.set("status", params.status);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  return requestMonitorJson<ScanQueueSummaryResponse>(`/api/queue${query ? `?${query}` : ""}`);
 }
 
 export function startScan(

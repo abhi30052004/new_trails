@@ -1,7 +1,9 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -12,11 +14,14 @@ import {
   Globe,
   History,
   Image as ImageIcon,
+  Layers,
+  ListChecks,
   Loader2,
   Maximize2,
+  Move,
   Play,
-  RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -24,25 +29,27 @@ import {
   ZoomOut,
 } from "lucide-react";
 import {
-  comparePageSnapshots,
   fetchEventComparison,
   fetchEventEvidence,
   fetchPageSnapshots,
   resolveMonitorAssetUrl,
   resolveSnapshotScreenshotUrl,
-  restorePageBaseline,
 } from "../api";
 import type {
   ChangeEvidenceRecord,
   ChangedRegion,
   EventComparisonResponse,
+  MonitoringScope,
+  PageCategory,
+  PageMonitoringStatus,
+  PageOverviewRecord,
   PageSnapshotSummary,
   RegisteredSite,
   ScanPageChangeDetail,
   ScanPageResultRecord,
+  ScanQueueSummaryResponse,
   ScanRunRecord,
   ScanStartPayload,
-  SnapshotComparisonResponse,
 } from "../types";
 
 export type ResultTab = "differences" | "all" | "changed" | "unchanged" | "failed";
@@ -82,6 +89,8 @@ export function ScanRunStatusBadge({ scan }: { scan: ScanRunRecord }) {
     );
   }
   if (
+    scan.scan_status === "initial_baseline" ||
+    scan.is_baseline ||
     scan.baseline_description === "Initial baseline created" ||
     scan.compare_against === "initial"
   ) {
@@ -171,12 +180,14 @@ function formatEvidenceAvailability(page: ScanPageResultRecord): string {
 
 export function NewScanPanel({
   sites,
+  selectedSite,
   submitting,
   error,
   resetKey = 0,
   onStartScan,
 }: {
   sites: RegisteredSite[];
+  selectedSite?: RegisteredSite | null;
   submitting: boolean;
   error: string | null;
   resetKey?: number;
@@ -184,12 +195,32 @@ export function NewScanPanel({
 }) {
   const [url, setUrl] = useState("");
   const [maxPages, setMaxPages] = useState(10);
+  const [showSettings, setShowSettings] = useState(false);
+  const [crawlDepth, setCrawlDepth] = useState(2);
+  const [sitemapUrl, setSitemapUrl] = useState("");
+  const [monitoringScope, setMonitoringScope] = useState<MonitoringScope>("same_domain");
+  const [discoverApiEndpoints, setDiscoverApiEndpoints] = useState(false);
 
   useEffect(() => {
     if (resetKey > 0) {
       setUrl("");
+      setMaxPages(10);
+      setCrawlDepth(2);
+      setSitemapUrl("");
+      setMonitoringScope("same_domain");
+      setDiscoverApiEndpoints(false);
     }
   }, [resetKey]);
+
+  useEffect(() => {
+    if (!selectedSite) return;
+    setUrl(selectedSite.base_url);
+    setMaxPages(selectedSite.max_pages || 10);
+    setCrawlDepth(selectedSite.crawl_depth ?? 2);
+    setSitemapUrl(selectedSite.sitemap_url ?? "");
+    setMonitoringScope(selectedSite.monitoring_scope ?? "same_domain");
+    setDiscoverApiEndpoints(Boolean(selectedSite.discover_api_endpoints));
+  }, [selectedSite]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -200,6 +231,10 @@ export function NewScanPanel({
       max_pages: maxPages,
       include_summary: true,
       include_screenshots: true,
+      crawl_depth: crawlDepth,
+      sitemap_url: sitemapUrl.trim() ? sitemapUrl.trim() : null,
+      monitoring_scope: monitoringScope,
+      discover_api_endpoints: discoverApiEndpoints,
     });
   };
 
@@ -243,20 +278,92 @@ export function NewScanPanel({
           )}
         </div>
 
-        <div>
-          <label htmlFor="scan-max-pages" className="mb-1 block font-medium text-slate-700">
-            Maximum pages to scan
-          </label>
-          <input
-            id="scan-max-pages"
-            type="number"
-            min={1}
-            max={200}
-            value={maxPages}
-            onChange={(e) => setMaxPages(Math.max(1, Math.min(200, Number(e.target.value) || 10)))}
-            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-500 focus:outline-none"
-          />
+        <div className="flex items-end gap-2">
+          <div className="flex-1">
+            <label htmlFor="scan-max-pages" className="mb-1 block font-medium text-slate-700">
+              Maximum pages to scan
+            </label>
+            <input
+              id="scan-max-pages"
+              type="number"
+              min={1}
+              max={200}
+              value={maxPages}
+              onChange={(e) => setMaxPages(Math.max(1, Math.min(200, Number(e.target.value) || 10)))}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-500 focus:outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+              showSettings
+                ? "border-teal-300 bg-teal-50 text-teal-800"
+                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Discovery
+          </button>
         </div>
+
+        {showSettings && (
+          <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/80 p-3">
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="scan-crawl-depth" className="mb-1 block text-[11px] font-medium text-slate-700">
+                  Crawl Depth
+                </label>
+                <input
+                  id="scan-crawl-depth"
+                  type="number"
+                  min={0}
+                  max={6}
+                  value={crawlDepth}
+                  onChange={(e) => setCrawlDepth(Math.max(0, Math.min(6, Number(e.target.value) || 0)))}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                />
+              </div>
+              <div>
+                <label htmlFor="scan-scope" className="mb-1 block text-[11px] font-medium text-slate-700">
+                  Scope
+                </label>
+                <select
+                  id="scan-scope"
+                  value={monitoringScope}
+                  onChange={(e) => setMonitoringScope(e.target.value as MonitoringScope)}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                >
+                  <option value="same_domain">Same domain</option>
+                  <option value="include_subdomains">Include subdomains</option>
+                  <option value="path_prefix">Path prefix</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label htmlFor="scan-sitemap-url" className="mb-1 block text-[11px] font-medium text-slate-700">
+                Custom Sitemap URL (optional)
+              </label>
+              <input
+                id="scan-sitemap-url"
+                type="url"
+                value={sitemapUrl}
+                onChange={(e) => setSitemapUrl(e.target.value)}
+                placeholder="https://example.com/sitemap.xml"
+                className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 placeholder-slate-400"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-[11px] text-slate-700">
+              <input
+                type="checkbox"
+                checked={discoverApiEndpoints}
+                onChange={(e) => setDiscoverApiEndpoints(e.target.checked)}
+                className="rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              Inventory passive JSON/XHR API endpoints
+            </label>
+          </div>
+        )}
 
         {error && (
           <div className="flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800">
@@ -283,6 +390,136 @@ export function NewScanPanel({
           )}
         </button>
       </form>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Left Panel: Registered Sites Filter & Queue Summary
+// ---------------------------------------------------------------------------
+
+export function RegisteredSitesPanel({
+  sites,
+  selectedSiteId,
+  onSelectSite,
+  onQuickScanSite,
+  submittingScan,
+}: {
+  sites: RegisteredSite[];
+  selectedSiteId: string | null;
+  onSelectSite: (siteId: string | null) => void;
+  onQuickScanSite?: (site: RegisteredSite) => Promise<void>;
+  submittingScan?: boolean;
+}) {
+  if (sites.length === 0) return null;
+
+  return (
+    <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Globe className="h-3.5 w-3.5 text-teal-600" />
+          <h2 className="text-xs font-semibold text-slate-900">Registered Websites</h2>
+        </div>
+        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+          {sites.length}
+        </span>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          onClick={() => onSelectSite(null)}
+          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+            selectedSiteId === null
+              ? "bg-teal-600 text-white shadow-sm"
+              : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+          }`}
+        >
+          All Sites
+        </button>
+        {sites.map((site) => {
+          const active = site.site_id === selectedSiteId;
+          return (
+            <div key={site.site_id} className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onSelectSite(active ? null : site.site_id)}
+                title={`${site.base_url} · depth ${site.crawl_depth ?? 2} · ${site.monitoring_scope ?? "same_domain"}`}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? "bg-teal-600 text-white shadow-sm"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                <span className="max-w-[140px] truncate">{site.name || site.domain}</span>
+                <span
+                  className={`rounded px-1 text-[10px] ${
+                    active ? "bg-teal-500 text-white" : "bg-white text-slate-600"
+                  }`}
+                >
+                  {site.pages_discovered}p
+                </span>
+              </button>
+              {active && onQuickScanSite && (
+                <button
+                  type="button"
+                  disabled={submittingScan}
+                  onClick={() => void onQuickScanSite(site)}
+                  title="Scan Now using this site's saved discovery configuration"
+                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 text-[10px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  Scan Now
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+export function QueueStatusPanel({
+  queue,
+}: {
+  queue: ScanQueueSummaryResponse | null;
+}) {
+  if (!queue) return null;
+  const totalJobs = queue.pending + queue.running + queue.completed + queue.failed;
+  if (totalJobs === 0) return null;
+
+  return (
+    <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <ListChecks className="h-3.5 w-3.5 text-slate-500" />
+          <h2 className="text-xs font-semibold text-slate-900">Scan Queue</h2>
+        </div>
+        <span className="text-[10px] text-slate-500">{totalJobs} total</span>
+      </div>
+      <div className="grid grid-cols-5 gap-1.5 text-center text-[10px]">
+        <div className="rounded bg-slate-50 px-1.5 py-1">
+          <span className="block font-semibold text-slate-800">{queue.pending}</span>
+          <span className="text-slate-500">Pending</span>
+        </div>
+        <div className="rounded bg-sky-50 px-1.5 py-1">
+          <span className="block font-semibold text-sky-800">{queue.running}</span>
+          <span className="text-sky-600">Running</span>
+        </div>
+        <div className="rounded bg-emerald-50 px-1.5 py-1">
+          <span className="block font-semibold text-emerald-800">{queue.completed}</span>
+          <span className="text-emerald-600">Done</span>
+        </div>
+        <div className="rounded bg-amber-50 px-1.5 py-1">
+          <span className="block font-semibold text-amber-800">{queue.retrying}</span>
+          <span className="text-amber-600">Retry</span>
+        </div>
+        <div className="rounded bg-rose-50 px-1.5 py-1">
+          <span className="block font-semibold text-rose-800">{queue.failed}</span>
+          <span className="text-rose-600">Failed</span>
+        </div>
+      </div>
     </section>
   );
 }
@@ -382,10 +619,20 @@ export function ScanHistoryPanel({
                     <strong className={scan.changed_count > 0 ? "text-amber-700" : "text-slate-700"}>
                       {scan.changed_count}
                     </strong>{" "}
-                    changed · {scan.pages_scanned} page{scan.pages_scanned === 1 ? "" : "s"}
+                    changed
+                    {typeof scan.change_count === "number" && scan.change_count > 0
+                      ? ` (${scan.change_count} changes)`
+                      : ""}
+                    {" · "}
+                    {scan.pages_scanned} page{scan.pages_scanned === 1 ? "" : "s"}
                   </span>
                   <span className="truncate">{formatDateTime(scan.started_at)}</span>
                 </div>
+                {scan.previous_scan_number && (
+                  <p className="mt-0.5 text-[10px] text-slate-500">
+                    Compared with Scan #{scan.previous_scan_number}
+                  </p>
+                )}
 
                 <div
                   className="mt-2 flex items-center justify-end gap-1.5"
@@ -509,87 +756,211 @@ function ImageChangePreviewCard({ src, label }: { src: string; label: string }) 
 // Safe Screenshot Image + Bounding-Box Overlay Preview
 // ---------------------------------------------------------------------------
 
+export type LightboxMode = "single" | "side-by-side" | "overlay";
+export type EvidenceImageKey = "before" | "after" | "diff" | "snapshot";
+
+interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+function normalizeValidRegions(regions?: ChangedRegion[] | null): ChangedRegion[] {
+  if (!Array.isArray(regions)) return [];
+  return regions.filter(
+    (r) =>
+      r != null &&
+      Number.isFinite(r.x) &&
+      Number.isFinite(r.y) &&
+      Number.isFinite(r.width) &&
+      Number.isFinite(r.height) &&
+      r.width > 0 &&
+      r.height > 0
+  );
+}
+
 function SafeEvidenceImage({
   title,
   src,
   regions,
   showBoxes,
-  viewportWidth,
-  viewportHeight,
+  selectedRegionIndex = null,
+  onSelectRegion,
+  coordinateReferenceWidth,
+  onImageDimensions,
   unavailableText,
   onZoom,
+  previewHeightClass = "max-h-64",
 }: {
   title: string;
   src: string | null;
   regions?: ChangedRegion[];
   showBoxes?: boolean;
-  viewportWidth?: number;
-  viewportHeight?: number;
+  selectedRegionIndex?: number | null;
+  onSelectRegion?: (index: number | null) => void;
+  coordinateReferenceWidth?: number | null;
+  onImageDimensions?: (dims: ImageDimensions | null) => void;
   unavailableText: string;
   onZoom?: (src: string, title: string) => void;
+  previewHeightClass?: string;
 }) {
   const [failed, setFailed] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<ImageDimensions | null>(null);
+  const validRegions = useMemo(() => normalizeValidRegions(regions), [regions]);
 
   useEffect(() => {
     setFailed(false);
+    setNaturalSize(null);
+    onImageDimensions?.(null);
   }, [src]);
 
+  const coordScale =
+    naturalSize &&
+    coordinateReferenceWidth &&
+    coordinateReferenceWidth > 0 &&
+    naturalSize.width > 0
+      ? naturalSize.width / coordinateReferenceWidth
+      : 1;
+
   return (
-    <div className="flex flex-col rounded-lg border border-slate-200 bg-white overflow-hidden">
-      <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] font-medium text-slate-700">
-        <span>{title}</span>
-        {src && !failed && onZoom && (
-          <button
-            type="button"
-            onClick={() => onZoom(src, title)}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200/70"
-          >
-            <Maximize2 className="h-3 w-3" />
-            Zoom
-          </button>
-        )}
+    <div className="flex flex-col overflow-hidden rounded-lg border border-slate-200 bg-white">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] font-medium text-slate-700">
+        <span className="truncate">{title}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {naturalSize && (
+            <span className="hidden text-[10px] text-slate-400 sm:inline">
+              {naturalSize.width}×{naturalSize.height}
+            </span>
+          )}
+          {src && !failed && onZoom && (
+            <button
+              type="button"
+              title={`Open ${title} in full-screen viewer`}
+              aria-label={`Open ${title} in full-screen viewer`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onZoom(src, title);
+              }}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+            >
+              <Maximize2 className="h-3 w-3" />
+              Full Screen
+            </button>
+          )}
+        </div>
       </div>
       {!src || failed ? (
-        <div className="flex h-40 flex-col items-center justify-center bg-slate-50 p-3 text-center text-[11px] text-slate-500">
+        <div className="flex h-44 flex-col items-center justify-center bg-slate-50 p-3 text-center text-[11px] text-slate-500">
           <ImageIcon className="mb-1.5 h-5 w-5 text-slate-300" />
           <span>{unavailableText}</span>
         </div>
       ) : (
         <div
           onClick={() => onZoom?.(src, title)}
-          className="relative max-h-56 cursor-zoom-in overflow-auto bg-slate-100 p-1.5"
+          className={`relative ${previewHeightClass} overflow-auto bg-slate-100 p-1.5 ${
+            onZoom ? "cursor-zoom-in" : ""
+          }`}
         >
-          <div className="relative mx-auto w-full">
+          <div className="relative inline-block w-full align-top">
             <img
               src={src}
               alt={title}
-              onError={() => setFailed(true)}
-              className="block w-full rounded border border-slate-200 bg-white"
+              draggable={false}
+              onLoad={(e) => {
+                const w = e.currentTarget.naturalWidth;
+                const h = e.currentTarget.naturalHeight;
+                if (w > 0 && h > 0) {
+                  const dims = { width: w, height: h };
+                  setNaturalSize(dims);
+                  onImageDimensions?.(dims);
+                }
+              }}
+              onError={() => {
+                setFailed(true);
+                setNaturalSize(null);
+                onImageDimensions?.(null);
+              }}
+              className="block h-auto w-full select-none rounded border border-slate-200 bg-white"
             />
-            {showBoxes &&
-              regions &&
-              regions.length > 0 &&
-              viewportWidth &&
-              viewportHeight && (
-                <svg
-                  viewBox={`0 0 ${viewportWidth} ${viewportHeight}`}
-                  preserveAspectRatio="none"
-                  className="pointer-events-none absolute inset-0 h-full w-full"
-                >
-                  {regions.map((r, i) => (
-                    <rect
-                      key={i}
-                      x={r.x}
-                      y={r.y}
-                      width={r.width}
-                      height={r.height}
-                      fill="rgba(239, 68, 68, 0.14)"
-                      stroke="#dc2626"
-                      strokeWidth={Math.max(2, Math.round(viewportWidth / 450))}
-                    />
-                  ))}
-                </svg>
-              )}
+            {showBoxes && naturalSize && validRegions.length > 0 && (
+              <svg
+                viewBox={`0 0 ${naturalSize.width} ${naturalSize.height}`}
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 h-full w-full overflow-hidden rounded"
+              >
+                {validRegions.map((r, i) => {
+                  const rx = Math.max(0, r.x * coordScale);
+                  const ry = Math.max(0, r.y * coordScale);
+                  const rw = Math.max(1, r.width * coordScale);
+                  const rh = Math.max(1, r.height * coordScale);
+                  const isSelected = selectedRegionIndex === i;
+                  const baseStroke = Math.max(2, Math.round(naturalSize.width / 420));
+                  const labelFont = Math.max(13, Math.round(naturalSize.width / 82));
+                  const badgeW = Math.max(26, Math.round(labelFont * 1.9));
+                  const badgeH = Math.max(18, Math.round(labelFont * 1.3));
+                  const labelX = Math.min(naturalSize.width - badgeW - 2, rx);
+                  const labelY = ry >= badgeH + 2 ? ry - badgeH - 2 : ry + 2;
+                  return (
+                    <g key={i}>
+                      <rect
+                        x={rx}
+                        y={ry}
+                        width={rw}
+                        height={rh}
+                        fill={
+                          isSelected
+                            ? "rgba(13, 148, 136, 0.24)"
+                            : selectedRegionIndex !== null
+                              ? "rgba(239, 68, 68, 0.06)"
+                              : "rgba(239, 68, 68, 0.14)"
+                        }
+                        stroke={isSelected ? "#0d9488" : "#dc2626"}
+                        strokeWidth={isSelected ? baseStroke * 1.6 : baseStroke}
+                        strokeDasharray={isSelected || selectedRegionIndex === null ? undefined : "6 4"}
+                        style={{ pointerEvents: onSelectRegion ? "all" : "none", cursor: onSelectRegion ? "pointer" : "default" }}
+                        onClick={
+                          onSelectRegion
+                            ? (e) => {
+                                e.stopPropagation();
+                                onSelectRegion(isSelected ? null : i);
+                              }
+                            : undefined
+                        }
+                      />
+                      <g
+                        style={{ pointerEvents: onSelectRegion ? "all" : "none", cursor: onSelectRegion ? "pointer" : "default" }}
+                        onClick={
+                          onSelectRegion
+                            ? (e) => {
+                                e.stopPropagation();
+                                onSelectRegion(isSelected ? null : i);
+                              }
+                            : undefined
+                        }
+                      >
+                        <rect
+                          x={labelX}
+                          y={labelY}
+                          width={badgeW}
+                          height={badgeH}
+                          rx={4}
+                          fill={isSelected ? "#0d9488" : "#dc2626"}
+                        />
+                        <text
+                          x={labelX + badgeW / 2}
+                          y={labelY + badgeH * 0.72}
+                          textAnchor="middle"
+                          fontSize={labelFont}
+                          fontWeight="700"
+                          fill="#ffffff"
+                        >
+                          #{i + 1}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })}
+              </svg>
+            )}
           </div>
         </div>
       )}
@@ -615,12 +986,15 @@ function DetailedChangeViewer({
   page,
   includeScreenshots,
   onOpenLightbox,
-  onBaselineRestored,
 }: {
   page: ScanPageResultRecord;
   includeScreenshots: boolean;
-  onOpenLightbox: (page: ScanPageResultRecord, initialMode?: "side-by-side" | "overlay") => void;
-  onBaselineRestored: () => Promise<void> | void;
+  onOpenLightbox: (
+    page: ScanPageResultRecord,
+    initialMode?: LightboxMode,
+    initialImage?: EvidenceImageKey,
+    initialRegionIndex?: number | null
+  ) => void;
 }) {
   const [activeTab, setActiveTab] = useState<DetailTab>("summary");
   const [comparison, setComparison] = useState<EventComparisonResponse | null>(null);
@@ -628,14 +1002,15 @@ function DetailedChangeViewer({
   const [snapshots, setSnapshots] = useState<PageSnapshotSummary[]>([]);
   const [loadingExtra, setLoadingExtra] = useState(false);
   const [rawDomExpanded, setRawDomExpanded] = useState(false);
+  const [selectedRegionIndex, setSelectedRegionIndex] = useState<number | null>(null);
+  const [beforeDims, setBeforeDims] = useState<ImageDimensions | null>(null);
+  const [diffDims, setDiffDims] = useState<ImageDimensions | null>(null);
 
-  // Snapshot history compare/restore state
-  const [fromSnapId, setFromSnapId] = useState("");
-  const [toSnapId, setToSnapId] = useState("");
-  const [snapComp, setSnapComp] = useState<SnapshotComparisonResponse | null>(null);
-  const [comparingSnaps, setComparingSnaps] = useState(false);
-  const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
-  const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+  useEffect(() => {
+    setSelectedRegionIndex(null);
+    setBeforeDims(null);
+    setDiffDims(null);
+  }, [page.result_id, page.event_id]);
 
   const loadExtra = useCallback(async () => {
     setLoadingExtra(true);
@@ -649,10 +1024,6 @@ function DetailedChangeViewer({
       setEvidence(evRes);
       if (snapsRes?.snapshots) {
         setSnapshots(snapsRes.snapshots);
-        setToSnapId(snapsRes.snapshots[0]?.snapshot_id ?? "");
-        setFromSnapId(
-          snapsRes.snapshots[1]?.snapshot_id ?? snapsRes.snapshots[0]?.snapshot_id ?? ""
-        );
       }
     } finally {
       setLoadingExtra(false);
@@ -1077,85 +1448,186 @@ function DetailedChangeViewer({
       )}
 
       {/* 7. Before & After Screenshots */}
-      {activeTab === "screenshots" && (
-        <div className="space-y-3 text-xs">
-          {!includeScreenshots ? (
-            <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-slate-500">
-              Highlighted screenshots were turned off for this scan.
-            </p>
-          ) : page.result_status === "changed" ? (
-            page.screenshot_generation_status === "skipped_api_only" ? (
-              <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-3 text-sky-900">
-                <strong>Public JSON/API Change Only:</strong> Structured API data changed with
-                identical visual appearance, so extra screenshots were skipped.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-slate-600">
-                    Policy:{" "}
-                    <strong>{page.screenshot_generation_status.replace(/_/g, " ")}</strong>
-                  </span>
-                  {(beforeUrl || afterUrl || diffUrl) && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenLightbox(page, "side-by-side")}
-                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Columns2 className="h-3.5 w-3.5" />
-                      Open Full Comparison Viewer
-                    </button>
-                  )}
+      {activeTab === "screenshots" && (() => {
+        const validRegions = normalizeValidRegions(evidence?.changed_regions);
+        const refWidth = beforeDims?.width ?? diffDims?.width ?? null;
+        const activeRegion =
+          selectedRegionIndex !== null && validRegions[selectedRegionIndex]
+            ? validRegions[selectedRegionIndex]
+            : null;
+        return (
+          <div className="space-y-3 text-xs">
+            {!includeScreenshots ? (
+              <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-slate-500">
+                Highlighted screenshots were turned off for this scan.
+              </p>
+            ) : page.result_status === "changed" ? (
+              page.screenshot_generation_status === "skipped_api_only" ? (
+                <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-3 text-sky-900">
+                  <strong>Public JSON/API Change Only:</strong> Structured API data changed with
+                  identical visual appearance, so extra screenshots were skipped.
                 </div>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <SafeEvidenceImage
-                    title="Before Screenshot"
-                    src={beforeUrl}
-                    regions={evidence?.changed_regions}
-                    showBoxes
-                    viewportWidth={evidence?.viewport_width}
-                    viewportHeight={evidence?.viewport_height}
-                    unavailableText="Previous baseline screenshot unavailable."
-                    onZoom={() => onOpenLightbox(page, "side-by-side")}
-                  />
-                  <SafeEvidenceImage
-                    title="After Screenshot"
-                    src={afterUrl}
-                    regions={evidence?.changed_regions}
-                    showBoxes
-                    viewportWidth={evidence?.viewport_width}
-                    viewportHeight={evidence?.viewport_height}
-                    unavailableText={
-                      page.screenshot_generation_status === "minor_diff_only"
-                        ? "Minor change policy generated diff only (open Snapshot History for full snapshot)."
-                        : "After screenshot unavailable."
-                    }
-                    onZoom={() => onOpenLightbox(page, "side-by-side")}
-                  />
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-600">
+                      Policy:{" "}
+                      <strong>{page.screenshot_generation_status.replace(/_/g, " ")}</strong>
+                      {evidence?.difference_percentage !== null &&
+                        evidence?.difference_percentage !== undefined && (
+                          <> · {evidence.difference_percentage.toFixed(2)}% visual difference</>
+                        )}
+                    </span>
+                    {(beforeUrl || afterUrl || diffUrl) && (
+                      <div className="flex items-center gap-2">
+                        {selectedRegionIndex !== null && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedRegionIndex(null)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            <X className="h-3 w-3" />
+                            Clear Selection
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenLightbox(
+                              page,
+                              "side-by-side",
+                              beforeUrl ? "before" : diffUrl ? "diff" : "after",
+                              selectedRegionIndex
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
+                        >
+                          <Columns2 className="h-3.5 w-3.5" />
+                          Open Full Comparison Viewer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {validRegions.length > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-700">
+                          Changed Regions ({validRegions.length}) — click to highlight:
+                        </span>
+                        {validRegions.map((r, idx) => {
+                          const active = selectedRegionIndex === idx;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setSelectedRegionIndex(active ? null : idx)}
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition ${
+                                active
+                                  ? "bg-teal-600 text-white shadow-sm"
+                                  : "border border-slate-200 bg-white text-slate-700 hover:border-teal-400 hover:text-teal-800"
+                              }`}
+                            >
+                              #{idx + 1} · {r.region_type} ({r.width}×{r.height})
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {activeRegion && selectedRegionIndex !== null && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-teal-200 bg-teal-50/70 px-2.5 py-1.5 text-[11px] text-teal-950">
+                          <div className="space-y-0.5">
+                            <p className="font-semibold">
+                              Selected Region #{selectedRegionIndex + 1} ({activeRegion.region_type})
+                            </p>
+                            <p className="font-mono text-[10px] text-teal-800">
+                              Origin ({activeRegion.x}, {activeRegion.y}) · Size {activeRegion.width}×
+                              {activeRegion.height}px · Changed ratio{" "}
+                              {(activeRegion.change_ratio * 100).toFixed(1)}%
+                              {activeRegion.confirmed ? " · Confirmed" : ""}
+                            </p>
+                            {activeRegion.ocr_text && (
+                              <p className="text-[11px] text-slate-700">
+                                OCR text: “{activeRegion.ocr_text}”
+                              </p>
+                            )}
+                          </div>
+                          {page.change_details[0] && (
+                            <span className="rounded bg-white/80 px-2 py-0.5 text-[10px] text-slate-700 ring-1 ring-teal-200">
+                              {page.change_details[0].category}: {page.change_details[0].what}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <SafeEvidenceImage
+                      title="Before Screenshot"
+                      src={beforeUrl}
+                      regions={validRegions}
+                      showBoxes
+                      selectedRegionIndex={selectedRegionIndex}
+                      onSelectRegion={setSelectedRegionIndex}
+                      coordinateReferenceWidth={refWidth}
+                      onImageDimensions={setBeforeDims}
+                      unavailableText="Previous baseline screenshot unavailable."
+                      onZoom={() =>
+                        onOpenLightbox(page, "single", "before", selectedRegionIndex)
+                      }
+                    />
+                    <SafeEvidenceImage
+                      title="After Screenshot"
+                      src={afterUrl}
+                      regions={validRegions}
+                      showBoxes
+                      selectedRegionIndex={selectedRegionIndex}
+                      onSelectRegion={setSelectedRegionIndex}
+                      coordinateReferenceWidth={refWidth}
+                      unavailableText={
+                        page.screenshot_generation_status === "minor_diff_only"
+                          ? "Minor change policy generated diff only (open Snapshot History for full snapshot)."
+                          : "After screenshot unavailable."
+                      }
+                      onZoom={() =>
+                        onOpenLightbox(page, "single", "after", selectedRegionIndex)
+                      }
+                    />
+                  </div>
                   <SafeEvidenceImage
                     title="Highlighted Difference"
                     src={diffUrl}
+                    regions={validRegions}
+                    showBoxes
+                    selectedRegionIndex={selectedRegionIndex}
+                    onSelectRegion={setSelectedRegionIndex}
+                    coordinateReferenceWidth={refWidth}
+                    onImageDimensions={setDiffDims}
+                    previewHeightClass="max-h-72"
                     unavailableText="Difference screenshot unavailable for this event."
-                    onZoom={() => onOpenLightbox(page, "side-by-side")}
+                    onZoom={() =>
+                      onOpenLightbox(page, "single", "diff", selectedRegionIndex)
+                    }
                   />
                 </div>
+              )
+            ) : snapShotUrl ? (
+              <div className="max-w-lg">
+                <SafeEvidenceImage
+                  title={`Current Snapshot v${page.current_version_number ?? 1}`}
+                  src={snapShotUrl}
+                  unavailableText="Screenshot unavailable."
+                  onZoom={() => onOpenLightbox(page, "single", "snapshot", null)}
+                />
               </div>
-            )
-          ) : snapShotUrl ? (
-            <div className="max-w-md">
-              <SafeEvidenceImage
-                title={`Current Snapshot v${page.current_version_number ?? 1}`}
-                src={snapShotUrl}
-                unavailableText="Screenshot unavailable."
-              />
-            </div>
-          ) : (
-            <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-slate-500">
-              No screenshots were generated because no meaningful change occurred (or the capture failed).
-            </p>
-          )}
-        </div>
-      )}
+            ) : (
+              <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-slate-500">
+                No screenshots were generated because no meaningful change occurred (or the capture failed).
+              </p>
+            )}
+          </div>
+        );
+      })()}
 
       {/* 8. Snapshot History */}
       {activeTab === "history" && (
@@ -1165,134 +1637,41 @@ function DetailedChangeViewer({
               No stored snapshot history available for this page yet.
             </p>
           ) : (
-            <>
-              {historyFeedback && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-900">
-                  {historyFeedback}
-                </div>
-              )}
-
-              {snapshots.length >= 2 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-                  <span className="font-medium text-slate-700">Compare Versions:</span>
-                  <select
-                    value={fromSnapId}
-                    onChange={(e) => setFromSnapId(e.target.value)}
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
-                  >
-                    {snapshots.map((s) => (
-                      <option key={s.snapshot_id} value={s.snapshot_id}>
-                        v{s.version_number} ({formatDateTime(s.captured_at)})
-                      </option>
-                    ))}
-                  </select>
-                  <span className="text-slate-400">vs</span>
-                  <select
-                    value={toSnapId}
-                    onChange={(e) => setToSnapId(e.target.value)}
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
-                  >
-                    {snapshots.map((s) => (
-                      <option key={s.snapshot_id} value={s.snapshot_id}>
-                        v{s.version_number} ({formatDateTime(s.captured_at)})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={comparingSnaps || !fromSnapId || !toSnapId}
-                    onClick={async () => {
-                      if (!page.page_id) return;
-                      setComparingSnaps(true);
-                      try {
-                        const res = await comparePageSnapshots(page.page_id, fromSnapId, toSnapId);
-                        setSnapComp(res);
-                      } finally {
-                        setComparingSnaps(false);
-                      }
-                    }}
-                    className="rounded bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    {comparingSnaps ? "Comparing…" : "Compare"}
-                  </button>
-                </div>
-              )}
-
-              {snapComp && (
-                <div className="rounded-lg border border-teal-200 bg-teal-50/40 p-3 text-[11px] text-slate-800 space-y-1">
-                  <p className="font-semibold">
-                    Comparison v{snapComp.previous_version_number} → v
-                    {snapComp.current_version_number}
-                  </p>
-                  <p>
-                    Sections: +{snapComp.added_sections.length} added · -
-                    {snapComp.removed_sections.length} removed · ~{snapComp.changed_sections.length}{" "}
-                    modified · Entity changes: {snapComp.entity_changes.length} · API changes:{" "}
-                    {snapComp.api_diff?.changes?.length ?? 0}
-                  </p>
-                </div>
-              )}
-
-              <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200">
-                {snapshots.map((s) => (
-                  <div
-                    key={s.snapshot_id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
-                  >
-                    <div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-semibold text-slate-900">Snapshot v{s.version_number}</span>
-                        {s.is_active_baseline && (
-                          <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
-                            Active Baseline
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        {formatDateTime(s.captured_at)} · {s.component_count} components ·{" "}
-                        {s.layout_count} layout items
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {s.snapshot_id && (
-                        <a
-                          href={resolveSnapshotScreenshotUrl(s.snapshot_id)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[11px] font-medium text-sky-700 hover:underline"
-                        >
-                          Screenshot
-                        </a>
-                      )}
-                      {!s.is_active_baseline && page.page_id && (
-                        <button
-                          type="button"
-                          disabled={restoringSnapId === s.snapshot_id}
-                          onClick={async () => {
-                            if (!page.page_id) return;
-                            setRestoringSnapId(s.snapshot_id);
-                            try {
-                              const res = await restorePageBaseline(page.page_id, s.snapshot_id);
-                              setHistoryFeedback(
-                                `Restored Snapshot v${res.restored_version_number} as active baseline.`
-                              );
-                              await loadExtra();
-                              await onBaselineRestored();
-                            } finally {
-                              setRestoringSnapId(null);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          {restoringSnapId === s.snapshot_id ? "Restoring…" : "Set Baseline"}
-                        </button>
+            <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200">
+              {snapshots.map((s) => (
+                <div
+                  key={s.snapshot_id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">Snapshot v{s.version_number}</span>
+                      {s.is_active_baseline && (
+                        <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                          Latest Baseline
+                        </span>
                       )}
                     </div>
+                    <p className="text-[11px] text-slate-500">
+                      {formatDateTime(s.captured_at)} · {s.component_count} components ·{" "}
+                      {s.layout_count} layout items
+                    </p>
                   </div>
-                ))}
-              </div>
-            </>
+                  <div className="flex items-center gap-2">
+                    {s.snapshot_id && (
+                      <a
+                        href={resolveSnapshotScreenshotUrl(s.snapshot_id)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-medium text-sky-700 hover:underline"
+                      >
+                        Screenshot
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -1301,121 +1680,598 @@ function DetailedChangeViewer({
 }
 
 // ---------------------------------------------------------------------------
-// Highlighted Screenshot Lightbox Modal
+// Highlighted Screenshot & Full-Screen Evidence Viewer Modal
 // ---------------------------------------------------------------------------
 
 export function ScreenshotLightboxModal({
   page,
   initialMode = "side-by-side",
+  initialImage = "before",
+  initialRegionIndex = null,
   onClose,
 }: {
   page: ScanPageResultRecord | null;
-  initialMode?: "side-by-side" | "overlay";
+  initialMode?: LightboxMode;
+  initialImage?: EvidenceImageKey;
+  initialRegionIndex?: number | null;
   onClose: () => void;
 }) {
-  const [mode, setMode] = useState<"side-by-side" | "overlay">(initialMode);
+  const [mode, setMode] = useState<LightboxMode>(initialMode);
+  const [activeImageKey, setActiveImageKey] = useState<EvidenceImageKey>(initialImage);
   const [overlayOpacity, setOverlayOpacity] = useState(50);
   const [showBoxes, setShowBoxes] = useState(true);
-  const [zoom, setZoom] = useState(100);
+  const [zoomMode, setZoomMode] = useState<"fit" | "custom">("fit");
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [selectedRegionIndex, setSelectedRegionIndex] = useState<number | null>(initialRegionIndex);
   const [evidence, setEvidence] = useState<ChangeEvidenceRecord | null>(null);
+  const [singleDims, setSingleDims] = useState<ImageDimensions | null>(null);
+  const [beforeDims, setBeforeDims] = useState<ImageDimensions | null>(null);
+  const [diffDims, setDiffDims] = useState<ImageDimensions | null>(null);
+  const [overlayDims, setOverlayDims] = useState<ImageDimensions | null>(null);
+  const [probedRefWidth, setProbedRefWidth] = useState<number | null>(null);
+  const [singleFailed, setSingleFailed] = useState(false);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+  const panOriginRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number } | null>(null);
+
+  const availableImages = useMemo(() => {
+    if (!page) return [];
+    const list: { key: EvidenceImageKey; label: string; src: string }[] = [];
+    const b = resolveMonitorAssetUrl(page.before_screenshot_url);
+    const a = resolveMonitorAssetUrl(page.after_screenshot_url);
+    const d = resolveMonitorAssetUrl(page.diff_screenshot_url);
+    const s = resolveMonitorAssetUrl(page.snapshot_screenshot_url);
+    if (b) list.push({ key: "before", label: "Before Screenshot", src: b });
+    if (a) list.push({ key: "after", label: "After Screenshot", src: a });
+    if (d) list.push({ key: "diff", label: "Difference Screenshot", src: d });
+    if (list.length === 0 && s) list.push({ key: "snapshot", label: "Snapshot Screenshot", src: s });
+    return list;
+  }, [page]);
 
   useEffect(() => {
     setMode(initialMode);
-    setZoom(100);
-    if (!page?.event_id) {
+    setSelectedRegionIndex(initialRegionIndex ?? null);
+    setZoomMode("fit");
+    setZoomPercent(100);
+    setSingleDims(null);
+    setBeforeDims(null);
+    setDiffDims(null);
+    setOverlayDims(null);
+    setProbedRefWidth(null);
+    setSingleFailed(false);
+    if (!page) {
       setEvidence(null);
       return;
     }
+    if (availableImages.some((img) => img.key === initialImage)) {
+      setActiveImageKey(initialImage);
+    } else if (availableImages.length > 0) {
+      setActiveImageKey(availableImages[0].key);
+    }
+    const refSrc =
+      resolveMonitorAssetUrl(page.before_screenshot_url) ??
+      resolveMonitorAssetUrl(page.diff_screenshot_url);
+    let cancelled = false;
+    if (refSrc) {
+      const probe = new window.Image();
+      probe.onload = () => {
+        if (!cancelled && probe.naturalWidth > 0) {
+          setProbedRefWidth(probe.naturalWidth);
+        }
+      };
+      probe.src = refSrc;
+    }
+    if (!page.event_id) {
+      setEvidence(null);
+      return () => {
+        cancelled = true;
+      };
+    }
     fetchEventEvidence(page.event_id)
-      .then(setEvidence)
-      .catch(() => setEvidence(null));
-  }, [page, initialMode]);
+      .then((res) => {
+        if (!cancelled) setEvidence(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEvidence(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [page, initialMode, initialImage, initialRegionIndex, availableImages]);
+
+  useEffect(() => {
+    setSingleDims(null);
+    setSingleFailed(false);
+  }, [activeImageKey]);
+
+  const activeSingleImage = useMemo(
+    () => availableImages.find((img) => img.key === activeImageKey) ?? availableImages[0] ?? null,
+    [availableImages, activeImageKey]
+  );
+
+  const activeSingleIdx = useMemo(
+    () =>
+      activeSingleImage
+        ? availableImages.findIndex((img) => img.key === activeSingleImage.key)
+        : -1,
+    [availableImages, activeSingleImage]
+  );
+
+  const stepImage = useCallback(
+    (delta: -1 | 1) => {
+      if (availableImages.length <= 1 || activeSingleIdx < 0) return;
+      const nextIdx = (activeSingleIdx + delta + availableImages.length) % availableImages.length;
+      setActiveImageKey(availableImages[nextIdx].key);
+    },
+    [availableImages, activeSingleIdx]
+  );
+
+  useEffect(() => {
+    if (!page) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      } else if (mode === "single" && e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepImage(-1);
+      } else if (mode === "single" && e.key === "ArrowRight") {
+        e.preventDefault();
+        stepImage(1);
+      } else if (e.key === "+" || e.key === "=") {
+        setZoomMode("custom");
+        setZoomPercent((z) => Math.min(400, z + 25));
+      } else if (e.key === "-") {
+        setZoomMode("custom");
+        setZoomPercent((z) => Math.max(25, z - 25));
+      } else if (e.key === "0") {
+        setZoomMode("fit");
+        setZoomPercent(100);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [page, mode, onClose, stepImage]);
+
+  const validRegions = useMemo(() => normalizeValidRegions(evidence?.changed_regions), [evidence]);
+  const refWidth = beforeDims?.width ?? diffDims?.width ?? probedRefWidth ?? singleDims?.width ?? null;
+
+  // Center viewport on selected region when zoomed in
+  useEffect(() => {
+    if (
+      mode !== "single" ||
+      zoomMode !== "custom" ||
+      selectedRegionIndex === null ||
+      !singleDims ||
+      !viewportRef.current
+    ) {
+      return;
+    }
+    const region = validRegions[selectedRegionIndex];
+    if (!region) return;
+    const el = viewportRef.current;
+    const scale = zoomPercent / 100;
+    const coordScale = refWidth && refWidth > 0 ? singleDims.width / refWidth : 1;
+    const targetCx = (region.x + region.width / 2) * coordScale * scale;
+    const targetCy = (region.y + region.height / 2) * coordScale * scale;
+    el.scrollTo({
+      left: Math.max(0, targetCx - el.clientWidth / 2),
+      top: Math.max(0, targetCy - el.clientHeight / 2),
+      behavior: "smooth",
+    });
+  }, [mode, zoomMode, zoomPercent, selectedRegionIndex, singleDims, validRegions, refWidth]);
 
   if (!page) return null;
   const beforeUrl = resolveMonitorAssetUrl(page.before_screenshot_url);
   const afterUrl = resolveMonitorAssetUrl(page.after_screenshot_url);
   const diffUrl = resolveMonitorAssetUrl(page.diff_screenshot_url);
 
+  const selectedRegion =
+    selectedRegionIndex !== null && validRegions[selectedRegionIndex]
+      ? validRegions[selectedRegionIndex]
+      : null;
+
+  const canPan = mode === "single" && zoomMode === "custom";
+
+  const handlePanMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!canPan || !viewportRef.current) return;
+    if (e.button !== 0) return;
+    setIsPanning(true);
+    panOriginRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      scrollLeft: viewportRef.current.scrollLeft,
+      scrollTop: viewportRef.current.scrollTop,
+    };
+  };
+
+  const handlePanMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!isPanning || !panOriginRef.current || !viewportRef.current) return;
+    const dx = e.clientX - panOriginRef.current.x;
+    const dy = e.clientY - panOriginRef.current.y;
+    viewportRef.current.scrollLeft = panOriginRef.current.scrollLeft - dx;
+    viewportRef.current.scrollTop = panOriginRef.current.scrollTop - dy;
+  };
+
+  const stopPanning = () => {
+    setIsPanning(false);
+    panOriginRef.current = null;
+  };
+
+  const singleCoordScale =
+    singleDims && refWidth && refWidth > 0 ? singleDims.width / refWidth : 1;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-900/80 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Screenshot Evidence Viewer"
+      className="fixed inset-0 z-50 flex flex-col bg-slate-950/90 p-2 sm:p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 rounded-t-xl border border-slate-200 bg-white px-4 py-3"
+        className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 rounded-t-xl border border-slate-200 bg-white px-4 py-2.5"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <h3 className="truncate text-sm font-semibold text-slate-900">
-            {page.title || page.url} — Screenshot Evidence
+            {page.title || page.url} — Visual Evidence
           </h3>
           <p className="truncate text-[11px] text-slate-500">
             {page.content_change_count} content change(s) · {page.visual_change_count} visual
             difference(s)
+            {singleDims && mode === "single" && (
+              <> · Original {singleDims.width}×{singleDims.height}px</>
+            )}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {beforeUrl && afterUrl && (
-            <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {/* View Mode Switcher */}
+          <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+            <button
+              type="button"
+              onClick={() => setMode("single")}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                mode === "single" ? "bg-teal-600 text-white" : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Full Screen
+            </button>
+            {availableImages.length >= 2 && (
               <button
                 type="button"
                 onClick={() => setMode("side-by-side")}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${mode === "side-by-side" ? "bg-teal-600 text-white" : "text-slate-600"
-                  }`}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  mode === "side-by-side"
+                    ? "bg-teal-600 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
               >
                 Side-by-Side
               </button>
+            )}
+            {beforeUrl && afterUrl && (
               <button
                 type="button"
                 onClick={() => setMode("overlay")}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${mode === "overlay" ? "bg-teal-600 text-white" : "text-slate-600"
-                  }`}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  mode === "overlay"
+                    ? "bg-teal-600 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
               >
                 Overlay
               </button>
-            </div>
-          )}
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setShowBoxes((v) => !v)}
-            className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium ${showBoxes ? "border-teal-500 bg-teal-50 text-teal-800" : "border-slate-200 text-slate-600"
-              }`}
+            className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+              showBoxes
+                ? "border-teal-500 bg-teal-50 text-teal-800"
+                : "border-slate-200 text-slate-600 hover:bg-slate-50"
+            }`}
           >
             {showBoxes ? "Highlights On" : "Highlights Off"}
           </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(50, z - 25))}
-            className="rounded border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </button>
-          <span className="w-10 text-center text-[11px] font-medium text-slate-700">{zoom}%</span>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(200, z + 25))}
-            className="rounded border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </button>
+
+          {selectedRegionIndex !== null && (
+            <button
+              type="button"
+              onClick={() => setSelectedRegionIndex(null)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <X className="h-3 w-3" />
+              Clear Region
+            </button>
+          )}
+
+          {/* Zoom Controls */}
+          <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+            {mode === "single" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomMode("fit");
+                    setZoomPercent(100);
+                  }}
+                  className={`rounded px-2 py-1 text-[11px] font-medium ${
+                    zoomMode === "fit" ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-200/70"
+                  }`}
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomMode("custom");
+                    setZoomPercent(100);
+                  }}
+                  className={`rounded px-2 py-1 text-[11px] font-medium ${
+                    zoomMode === "custom" && zoomPercent === 100
+                      ? "bg-slate-800 text-white"
+                      : "text-slate-600 hover:bg-slate-200/70"
+                  }`}
+                >
+                  100%
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              title="Zoom out"
+              aria-label="Zoom out"
+              onClick={() => {
+                setZoomMode("custom");
+                setZoomPercent((z) => Math.max(25, z - 25));
+              }}
+              className="rounded p-1 text-slate-600 hover:bg-slate-200/70"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <span className="w-11 text-center text-[11px] font-medium text-slate-700">
+              {mode === "single" && zoomMode === "fit" ? "Fit" : `${zoomPercent}%`}
+            </span>
+            <button
+              type="button"
+              title="Zoom in"
+              aria-label="Zoom in"
+              onClick={() => {
+                setZoomMode("custom");
+                setZoomPercent((z) => Math.min(400, z + 25));
+              }}
+              className="rounded p-1 text-slate-600 hover:bg-slate-200/70"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
           <button
             type="button"
             aria-label="Close modal"
+            title="Close (Esc)"
             onClick={onClose}
-            className="rounded border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+            className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
 
+      {/* Single-image Navigation + Region Strip */}
+      {(mode === "single" && availableImages.length > 0) || validRegions.length > 0 ? (
+        <div
+          className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 border-x border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {mode === "single" && availableImages.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={availableImages.length <= 1}
+                onClick={() => stepImage(-1)}
+                title="Previous image (Left arrow)"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                <ArrowLeft className="h-3 w-3" />
+                Prev
+              </button>
+              {availableImages.map((img) => {
+                const isActive = activeSingleImage?.key === img.key;
+                return (
+                  <button
+                    key={img.key}
+                    type="button"
+                    onClick={() => setActiveImageKey(img.key)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                      isActive
+                        ? "bg-teal-600 text-white shadow-sm"
+                        : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    {img.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                disabled={availableImages.length <= 1}
+                onClick={() => stepImage(1)}
+                title="Next image (Right arrow)"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                Next
+                <ArrowRight className="h-3 w-3" />
+              </button>
+              {canPan && (
+                <span className="ml-1 hidden items-center gap-1 text-[11px] text-slate-500 md:inline-flex">
+                  <Move className="h-3 w-3" /> Drag to pan
+                </span>
+              )}
+            </div>
+          ) : (
+            <div />
+          )}
+
+          {validRegions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-slate-600">Regions:</span>
+              {validRegions.map((r, idx) => {
+                const active = selectedRegionIndex === idx;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => setSelectedRegionIndex(active ? null : idx)}
+                    className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                      active
+                        ? "bg-teal-600 text-white"
+                        : "border border-slate-200 bg-white text-slate-700 hover:border-teal-400"
+                    }`}
+                  >
+                    #{idx + 1} ({r.width}×{r.height})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Main Viewport */}
       <div
-        className="mx-auto flex-1 w-full max-w-6xl overflow-auto rounded-b-xl border-x border-b border-slate-200 bg-slate-100 p-4"
+        ref={viewportRef}
+        onMouseDown={handlePanMouseDown}
+        onMouseMove={handlePanMouseMove}
+        onMouseUp={stopPanning}
+        onMouseLeave={stopPanning}
+        className={`mx-auto flex-1 w-full max-w-7xl overflow-auto rounded-b-xl border-x border-b border-slate-200 bg-slate-900/95 p-4 ${
+          canPan ? (isPanning ? "cursor-grabbing select-none" : "cursor-grab") : ""
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {mode === "overlay" && beforeUrl && afterUrl ? (
-          <div className="mx-auto max-w-4xl space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-            <div className="flex items-center justify-between text-xs">
+        {mode === "single" ? (
+          activeSingleImage && !singleFailed ? (
+            <div
+              className={`flex min-h-full w-full ${
+                zoomMode === "fit" ? "items-center justify-center" : "items-start justify-center"
+              }`}
+            >
+              <div
+                className="relative inline-block align-top shadow-2xl"
+                style={
+                  zoomMode === "custom" && singleDims
+                    ? {
+                        width: `${Math.max(120, Math.round((singleDims.width * zoomPercent) / 100))}px`,
+                      }
+                    : undefined
+                }
+              >
+                <img
+                  src={activeSingleImage.src}
+                  alt={activeSingleImage.label}
+                  draggable={false}
+                  onLoad={(e) => {
+                    const w = e.currentTarget.naturalWidth;
+                    const h = e.currentTarget.naturalHeight;
+                    if (w > 0 && h > 0) setSingleDims({ width: w, height: h });
+                  }}
+                  onError={() => setSingleFailed(true)}
+                  className={
+                    zoomMode === "fit"
+                      ? "block max-h-[calc(100vh-14rem)] max-w-full w-auto h-auto rounded border border-slate-700 bg-white select-none"
+                      : "block w-full h-auto rounded border border-slate-700 bg-white select-none"
+                  }
+                />
+                {showBoxes && singleDims && validRegions.length > 0 && (
+                  <svg
+                    viewBox={`0 0 ${singleDims.width} ${singleDims.height}`}
+                    preserveAspectRatio="none"
+                    className="pointer-events-none absolute inset-0 h-full w-full overflow-hidden rounded"
+                  >
+                    {validRegions.map((r, i) => {
+                      const rx = Math.max(0, r.x * singleCoordScale);
+                      const ry = Math.max(0, r.y * singleCoordScale);
+                      const rw = Math.max(1, r.width * singleCoordScale);
+                      const rh = Math.max(1, r.height * singleCoordScale);
+                      const isSelected = selectedRegionIndex === i;
+                      const baseStroke = Math.max(2, Math.round(singleDims.width / 420));
+                      const labelFont = Math.max(13, Math.round(singleDims.width / 82));
+                      const badgeW = Math.max(26, Math.round(labelFont * 1.9));
+                      const badgeH = Math.max(18, Math.round(labelFont * 1.3));
+                      const labelX = Math.min(singleDims.width - badgeW - 2, rx);
+                      const labelY = ry >= badgeH + 2 ? ry - badgeH - 2 : ry + 2;
+                      return (
+                        <g key={i}>
+                          <rect
+                            x={rx}
+                            y={ry}
+                            width={rw}
+                            height={rh}
+                            fill={
+                              isSelected
+                                ? "rgba(13, 148, 136, 0.24)"
+                                : selectedRegionIndex !== null
+                                  ? "rgba(239, 68, 68, 0.06)"
+                                  : "rgba(239, 68, 68, 0.14)"
+                            }
+                            stroke={isSelected ? "#14b8a6" : "#ef4444"}
+                            strokeWidth={isSelected ? baseStroke * 1.6 : baseStroke}
+                            strokeDasharray={
+                              isSelected || selectedRegionIndex === null ? undefined : "6 4"
+                            }
+                            style={{ pointerEvents: "all", cursor: "pointer" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedRegionIndex(isSelected ? null : i);
+                            }}
+                          />
+                          <g
+                            style={{ pointerEvents: "all", cursor: "pointer" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedRegionIndex(isSelected ? null : i);
+                            }}
+                          >
+                            <rect
+                              x={labelX}
+                              y={labelY}
+                              width={badgeW}
+                              height={badgeH}
+                              rx={4}
+                              fill={isSelected ? "#0d9488" : "#dc2626"}
+                            />
+                            <text
+                              x={labelX + badgeW / 2}
+                              y={labelY + badgeH * 0.72}
+                              textAnchor="middle"
+                              fontSize={labelFont}
+                              fontWeight="700"
+                              fill="#ffffff"
+                            >
+                              #{i + 1}
+                            </text>
+                          </g>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center text-xs text-slate-300">
+              <ImageIcon className="mb-2 h-8 w-8 text-slate-500" />
+              Selected screenshot is unavailable.
+            </div>
+          )
+        ) : mode === "overlay" && beforeUrl && afterUrl ? (
+          <div className="mx-auto max-w-5xl space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-800">
                 Before / After Overlay ({overlayOpacity}% After)
               </span>
@@ -1428,44 +2284,137 @@ export function ScreenshotLightboxModal({
                 className="w-48 accent-teal-600"
               />
             </div>
-            <div className="relative mx-auto overflow-hidden rounded-lg border border-slate-200">
-              <img src={beforeUrl} alt="Before Screenshot" className="block w-full" />
-              <img
-                src={afterUrl}
-                alt="After Screenshot"
-                style={{ opacity: overlayOpacity / 100 }}
-                className="absolute inset-0 block h-full w-full object-cover"
-              />
+            <div
+              className="relative mx-auto overflow-auto rounded-lg border border-slate-200 bg-slate-100"
+              style={{ width: `${zoomPercent}%`, minWidth: "100%" }}
+            >
+              <div className="relative inline-block w-full align-top">
+                <img
+                  src={beforeUrl}
+                  alt="Before Screenshot"
+                  onLoad={(e) => {
+                    const w = e.currentTarget.naturalWidth;
+                    const h = e.currentTarget.naturalHeight;
+                    if (w > 0 && h > 0) setOverlayDims({ width: w, height: h });
+                  }}
+                  className="block h-auto w-full select-none"
+                />
+                <img
+                  src={afterUrl}
+                  alt="After Screenshot"
+                  style={{ opacity: overlayOpacity / 100 }}
+                  className="absolute inset-0 block h-full w-full object-contain object-top select-none"
+                />
+                {showBoxes && overlayDims && validRegions.length > 0 && (
+                  <svg
+                    viewBox={`0 0 ${overlayDims.width} ${overlayDims.height}`}
+                    preserveAspectRatio="none"
+                    className="pointer-events-none absolute inset-0 h-full w-full overflow-hidden"
+                  >
+                    {validRegions.map((r, i) => {
+                      const isSelected = selectedRegionIndex === i;
+                      const strokeW = Math.max(2, Math.round(overlayDims.width / 420));
+                      return (
+                        <rect
+                          key={i}
+                          x={r.x}
+                          y={r.y}
+                          width={r.width}
+                          height={r.height}
+                          fill={isSelected ? "rgba(13, 148, 136, 0.24)" : "rgba(239, 68, 68, 0.14)"}
+                          stroke={isSelected ? "#0d9488" : "#dc2626"}
+                          strokeWidth={isSelected ? strokeW * 1.6 : strokeW}
+                          style={{ pointerEvents: "all", cursor: "pointer" }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedRegionIndex(isSelected ? null : i);
+                          }}
+                        />
+                      );
+                    })}
+                  </svg>
+                )}
+              </div>
             </div>
           </div>
         ) : (
-          <div className="grid gap-4 lg:grid-cols-3" style={{ width: `${zoom}%`, minWidth: "100%" }}>
+          <div
+            className="grid gap-4 lg:grid-cols-3"
+            style={{ width: `${zoomPercent}%`, minWidth: "100%" }}
+          >
             <SafeEvidenceImage
               title="Before Screenshot"
               src={beforeUrl}
-              regions={evidence?.changed_regions}
+              regions={validRegions}
               showBoxes={showBoxes}
-              viewportWidth={evidence?.viewport_width}
-              viewportHeight={evidence?.viewport_height}
+              selectedRegionIndex={selectedRegionIndex}
+              onSelectRegion={setSelectedRegionIndex}
+              coordinateReferenceWidth={refWidth}
+              onImageDimensions={setBeforeDims}
+              previewHeightClass="max-h-[70vh]"
               unavailableText="Before screenshot unavailable."
+              onZoom={() => {
+                setActiveImageKey("before");
+                setMode("single");
+              }}
             />
             <SafeEvidenceImage
               title="After Screenshot"
               src={afterUrl}
-              regions={evidence?.changed_regions}
+              regions={validRegions}
               showBoxes={showBoxes}
-              viewportWidth={evidence?.viewport_width}
-              viewportHeight={evidence?.viewport_height}
+              selectedRegionIndex={selectedRegionIndex}
+              onSelectRegion={setSelectedRegionIndex}
+              coordinateReferenceWidth={refWidth}
+              previewHeightClass="max-h-[70vh]"
               unavailableText="After screenshot unavailable for minor diff-only events."
+              onZoom={() => {
+                setActiveImageKey("after");
+                setMode("single");
+              }}
             />
             <SafeEvidenceImage
               title="Visual Difference"
               src={diffUrl}
+              regions={validRegions}
+              showBoxes={showBoxes}
+              selectedRegionIndex={selectedRegionIndex}
+              onSelectRegion={setSelectedRegionIndex}
+              coordinateReferenceWidth={refWidth}
+              onImageDimensions={setDiffDims}
+              previewHeightClass="max-h-[70vh]"
               unavailableText="Difference image unavailable."
+              onZoom={() => {
+                setActiveImageKey("diff");
+                setMode("single");
+              }}
             />
           </div>
         )}
       </div>
+
+      {/* Selected Region Footer Info */}
+      {selectedRegion && selectedRegionIndex !== null && (
+        <div
+          className="mx-auto mt-1 flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-500/40 bg-slate-900 px-4 py-2 text-[11px] text-slate-100"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span>
+            <strong className="text-teal-300">Region #{selectedRegionIndex + 1}</strong> (
+            {selectedRegion.region_type}) · x={selectedRegion.x}, y={selectedRegion.y},{" "}
+            {selectedRegion.width}×{selectedRegion.height}px ·{" "}
+            {(selectedRegion.change_ratio * 100).toFixed(1)}% area changed
+            {selectedRegion.ocr_text ? ` · OCR: “${selectedRegion.ocr_text}”` : ""}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSelectedRegionIndex(null)}
+            className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+          >
+            Clear selection
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1587,14 +2536,17 @@ export function ScanDetailsPanel({
   loading,
   hasSites = true,
   onOpenLightbox,
-  onRefreshScan,
 }: {
   scan: ScanRunRecord | null;
   pages: ScanPageResultRecord[];
   loading: boolean;
   hasSites?: boolean;
-  onOpenLightbox: (page: ScanPageResultRecord, initialMode?: "side-by-side" | "overlay") => void;
-  onRefreshScan: () => Promise<void> | void;
+  onOpenLightbox: (
+    page: ScanPageResultRecord,
+    initialMode?: LightboxMode,
+    initialImage?: EvidenceImageKey,
+    initialRegionIndex?: number | null
+  ) => void;
 }) {
   const [resultTab, setResultTab] = useState<ResultTab>("differences");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
@@ -1728,7 +2680,9 @@ export function ScanDetailsPanel({
               <div className="rounded-lg bg-slate-50 px-3 py-2">
                 <span className="block text-[10px] uppercase text-slate-500">Compared with</span>
                 <span className="mt-0.5 block font-medium text-slate-800">
-                  {scan.baseline_description || "Previous successful capture"}
+                  {scan.previous_scan_number
+                    ? `Scan #${scan.previous_scan_number}`
+                    : scan.baseline_description || "Previous successful capture"}
                 </span>
               </div>
               <div className="rounded-lg bg-slate-50 px-3 py-2">
@@ -2000,7 +2954,6 @@ export function ScanDetailsPanel({
                       page={p}
                       includeScreenshots={scan.include_screenshots}
                       onOpenLightbox={onOpenLightbox}
-                      onBaselineRestored={onRefreshScan}
                     />
                   )}
                 </article>
@@ -2053,11 +3006,15 @@ export function ScanDetailsPanel({
                       title="Before"
                       src={beforeUrl}
                       unavailableText="Unavailable"
+                      onZoom={() => onOpenLightbox(p, "single", "before", null)}
                     />
                     <SafeEvidenceImage
-                      title="After"
+                      title={afterUrl ? "After" : "Difference"}
                       src={afterUrl || resolveMonitorAssetUrl(p.diff_screenshot_url)}
                       unavailableText="Diff only"
+                      onZoom={() =>
+                        onOpenLightbox(p, "single", afterUrl ? "after" : "diff", null)
+                      }
                     />
                   </div>
                 </div>
@@ -2067,5 +3024,203 @@ export function ScanDetailsPanel({
         </section>
       )}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Discovered Pages Inventory Panel (Category + Status Filters + Pagination)
+// ---------------------------------------------------------------------------
+
+const PAGE_CATEGORIES: PageCategory[] = [
+  "Homepage",
+  "Category Page",
+  "Product Page",
+  "Search Page",
+  "Content Page",
+  "Blog Page",
+  "Landing Page",
+  "Other / Unknown",
+];
+
+const MONITORING_STATUSES: PageMonitoringStatus[] = [
+  "discovered",
+  "pending",
+  "monitored",
+  "failed",
+  "disabled",
+];
+
+export function DiscoveredPagesPanel({
+  pages,
+  total,
+  loading,
+  categoryFilter,
+  statusFilter,
+  search,
+  offset,
+  limit,
+  onChangeCategory,
+  onChangeStatus,
+  onChangeSearch,
+  onChangeOffset,
+}: {
+  pages: PageOverviewRecord[];
+  total: number;
+  loading: boolean;
+  categoryFilter: PageCategory | "";
+  statusFilter: PageMonitoringStatus | "";
+  search: string;
+  offset: number;
+  limit: number;
+  onChangeCategory: (value: PageCategory | "") => void;
+  onChangeStatus: (value: PageMonitoringStatus | "") => void;
+  onChangeSearch: (value: string) => void;
+  onChangeOffset: (nextOffset: number) => void;
+}) {
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const currentPage = Math.floor(offset / limit) + 1;
+
+  return (
+    <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Layers className="h-4 w-4 text-teal-600" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            Discovered Pages Inventory ({total})
+          </h3>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            value={categoryFilter}
+            onChange={(e) => onChangeCategory(e.target.value as PageCategory | "")}
+            aria-label="Filter by page category"
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700"
+          >
+            <option value="">All Categories</option>
+            {PAGE_CATEGORIES.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
+              </option>
+            ))}
+          </select>
+          <select
+            value={statusFilter}
+            onChange={(e) => onChangeStatus(e.target.value as PageMonitoringStatus | "")}
+            aria-label="Filter by monitoring status"
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700"
+          >
+            <option value="">All Statuses</option>
+            {MONITORING_STATUSES.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => onChangeSearch(e.target.value)}
+            placeholder="Filter URL or title…"
+            className="w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+          />
+        </div>
+      </div>
+
+      {loading && pages.length === 0 ? (
+        <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-500">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Loading discovered pages…
+        </div>
+      ) : pages.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
+          No discovered pages match the current filter.
+        </p>
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-slate-200">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+              <tr>
+                <th className="px-3 py-2 font-medium">Page</th>
+                <th className="px-3 py-2 font-medium">Category</th>
+                <th className="px-3 py-2 font-medium">Source</th>
+                <th className="px-3 py-2 font-medium">Status</th>
+                <th className="px-3 py-2 font-medium">Last Scan</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {pages.map((p) => (
+                <tr key={p.page_id} className="hover:bg-slate-50/70">
+                  <td className="max-w-[260px] px-3 py-2">
+                    <p className="truncate font-medium text-slate-900" title={p.title || p.url}>
+                      {p.title || p.url}
+                    </p>
+                    <p className="truncate text-[11px] text-slate-500" title={p.url}>
+                      {p.url}
+                    </p>
+                    {(p.last_scan_error || p.error_details) && (
+                      <p className="mt-0.5 truncate text-[10px] text-rose-600" title={p.last_scan_error || p.error_details || ""}>
+                        {p.last_scan_error || p.error_details}
+                      </p>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2">
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700">
+                      {p.page_category || "Other / Unknown"}
+                    </span>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[11px] text-slate-600">
+                    {p.discovery_source || "internal_link"}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2">
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        p.monitoring_status === "monitored"
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                          : p.monitoring_status === "failed"
+                            ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
+                            : p.monitoring_status === "pending"
+                              ? "bg-sky-50 text-sky-700 ring-1 ring-sky-200"
+                              : "bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      {p.monitoring_status || p.discovery_status}
+                    </span>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[11px] text-slate-500">
+                    {formatDateTime(p.last_successful_scan_at || p.last_checked_at)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {total > limit && (
+        <div className="flex items-center justify-between pt-1 text-xs text-slate-600">
+          <span>
+            Page {currentPage} of {totalPages}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => onChangeOffset(Math.max(0, offset - limit))}
+              className="rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium hover:bg-slate-50 disabled:opacity-40"
+            >
+              Prev
+            </button>
+            <button
+              type="button"
+              disabled={offset + limit >= total}
+              onClick={() => onChangeOffset(offset + limit)}
+              className="rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium hover:bg-slate-50 disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

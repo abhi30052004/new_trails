@@ -58,6 +58,7 @@ function StepStatusBadge({ status }: { status: JourneyStepResult["status"] }) {
         Skipped
       </span>
     );
+
   }
   return (
     <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300 ring-1 ring-rose-500/30">
@@ -265,13 +266,12 @@ export default function JourneyAutomation({
         <div className="flex items-center gap-2 text-xs">
           {liveStatus !== "idle" && (
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ring-1 ${
-                liveStatus === "completed"
-                  ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
-                  : liveStatus === "failed"
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ring-1 ${liveStatus === "completed"
+                ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+                : liveStatus === "failed"
                   ? "bg-rose-500/15 text-rose-300 ring-rose-500/30"
                   : "bg-amber-500/15 text-amber-300 ring-amber-500/30"
-              }`}
+                }`}
             >
               {liveStatus === "running" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {liveStatus === "completed" && <CheckCircle2 className="h-3.5 w-3.5" />}
@@ -457,39 +457,39 @@ export default function JourneyAutomation({
 
                   {(journeyType === "three_uk" ||
                     (journeyType === "auto" && websiteUrl.toLowerCase().includes("three.co.uk"))) && (
-                    <div className="flex flex-wrap items-center gap-6 border-t border-slate-800/80 pt-3 text-xs text-slate-300">
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={addToBasket}
-                          onChange={(e) => setAddToBasket(e.target.checked)}
-                          disabled={isRunning}
-                          className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
-                        />
-                        Add to Basket &amp; Verify (stops safely before checkout)
-                      </label>
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={includeAddons}
-                          onChange={(e) => setIncludeAddons(e.target.checked)}
-                          disabled={isRunning}
-                          className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
-                        />
-                        Configure Add-ons
-                      </label>
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={includeInsurance}
-                          onChange={(e) => setIncludeInsurance(e.target.checked)}
-                          disabled={isRunning}
-                          className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
-                        />
-                        Include Insurance
-                      </label>
-                    </div>
-                  )}
+                      <div className="flex flex-wrap items-center gap-6 border-t border-slate-800/80 pt-3 text-xs text-slate-300">
+                        <label className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={addToBasket}
+                            onChange={(e) => setAddToBasket(e.target.checked)}
+                            disabled={isRunning}
+                            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                          />
+                          Add to Basket &amp; Verify (stops safely before checkout)
+                        </label>
+                        <label className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={includeAddons}
+                            onChange={(e) => setIncludeAddons(e.target.checked)}
+                            disabled={isRunning}
+                            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                          />
+                          Configure Add-ons
+                        </label>
+                        <label className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={includeInsurance}
+                            onChange={(e) => setIncludeInsurance(e.target.checked)}
+                            disabled={isRunning}
+                            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                          />
+                          Include Insurance
+                        </label>
+                      </div>
+                    )}
                 </div>
               )}
             </div>
@@ -840,13 +840,12 @@ export default function JourneyAutomation({
                     key={s.step_index}
                     type="button"
                     onClick={() => setActiveStepIdx(idx)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      idx === activeStepIdx
-                        ? "bg-indigo-600 text-white"
-                        : s.status === "failed"
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${idx === activeStepIdx
+                      ? "bg-indigo-600 text-white"
+                      : s.status === "failed"
                         ? "border border-rose-500/40 bg-rose-950/40 text-rose-200"
                         : "border border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-600"
-                    }`}
+                      }`}
                   >
                     {s.step_index}. {s.step_name}
                   </button>

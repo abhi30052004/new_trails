@@ -55,7 +55,8 @@ VOLATILE_QUERY_PARAMS: frozenset[str] = frozenset(
 )
 
 VOLATILE_ID_RE = re.compile(
-    r"^(?::r[0-9a-z]+:|react-aria-\d+|ember\d+|ng-tns-c\d+-\d+|"
+    r"^(?::r[0-9a-z]+:|react-aria-\d+|radix-[:a-z0-9-]+|headlessui-[a-z0-9-]+|"
+    r"mui-\d+|select2-[a-z0-9_-]+|ember\d+|ng-tns-c\d+-\d+|uid-\d+|"
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|"
     r"[0-9a-f]{16,}|\d{6,})$",
     re.IGNORECASE,
@@ -74,10 +75,13 @@ PROMO_HINT_RE = re.compile(
 )
 
 TIMESTAMP_TEXT_RE = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|"
+    r"\b\d{1,2}/\d{1,2}/\d{2,4},?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AP]M)?\b|"
+    r"\b\d{1,2}:\d{2}:\d{2}(?:\s?(?:AM|PM|UTC|GMT))?\b",
+    re.IGNORECASE,
 )
 RELATIVE_TIME_RE = re.compile(
-    r"\b(?:updated|refreshed|checked|synced)\s+(?:just\s+now|\d+\s+(?:sec(?:ond)?|min(?:ute)?|hour|hr)s?\s+ago)\b",
+    r"\b(?:updated|refreshed|checked|synced|generated|loaded)\s+(?:just\s+now|at\s+\S+|\d+\s+(?:sec(?:ond)?|min(?:ute)?|hour|hr)s?\s+ago)\b",
     re.IGNORECASE,
 )
 UUID_RE = re.compile(
@@ -166,6 +170,7 @@ class _SemanticHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._svg_depth = 0
+        self._noise_tags: list[str] = []
         self._stack: list[dict[str, Any]] = []
         self._context_stack: list[str] = []
         self.structure_tokens: list[str] = []
@@ -174,6 +179,21 @@ class _SemanticHTMLParser(HTMLParser):
         self.items: list[dict[str, Any]] = []
         self._item_seq = 0
         self._section_seq = 0
+
+    @staticmethod
+    def _is_volatile_noise_node(tag: str, attrs: dict[str, str]) -> bool:
+        if tag == "ins" and "adsbygoogle" in (attrs.get("class") or "").lower():
+            return True
+        if attrs.get("aria-busy", "").lower() == "true":
+            return True
+        if tag in {"img", "iframe", "script"}:
+            src_val = attrs.get("src") or attrs.get("data-src") or ""
+            if src_val and ANALYTICS_URL_HINT_RE.search(src_val):
+                return True
+        blob = " ".join(
+            filter(None, [attrs.get("id"), attrs.get("class"), attrs.get("aria-label"), attrs.get("data-testid")])
+        )
+        return bool(blob and (AD_NOISE_RE.search(blob) or LOADING_PLACEHOLDER_RE.search(blob)))
 
     def _current_context(self) -> str:
         return " > ".join(self._context_stack[-3:]) if self._context_stack else "root"
@@ -222,8 +242,17 @@ class _SemanticHTMLParser(HTMLParser):
             return
         if self._svg_depth > 0:
             return
+        if self._noise_tags:
+            if tag not in VOID_HTML_TAGS:
+                self._noise_tags.append(tag)
+            return
 
         attrs = {k.lower(): (v or "") for k, v in attrs_list}
+        if self._is_volatile_noise_node(tag, attrs):
+            if tag not in VOID_HTML_TAGS:
+                self._noise_tags.append(tag)
+            return
+
         role_attr = (attrs.get("role") or "").strip().lower()
         stable_id = self._extract_stable_id(attrs)
         aria_label = normalize_text(attrs.get("aria-label"))
@@ -241,11 +270,30 @@ class _SemanticHTMLParser(HTMLParser):
                 ]
                 if kept_cls:
                     struct_part += "." + ".".join(sorted(kept_cls)[:4])
-            for attr_name in ("type", "name", "disabled", "checked", "selected", "required", "href", "src", "action"):
+            for attr_name in (
+                "type",
+                "name",
+                "disabled",
+                "checked",
+                "selected",
+                "required",
+                "hidden",
+                "aria-hidden",
+                "aria-expanded",
+                "alt",
+                "title",
+                "placeholder",
+                "poster",
+                "href",
+                "src",
+                "action",
+            ):
                 if attr_name in attrs:
                     val = (attrs.get(attr_name) or "").strip()
-                    if attr_name in {"href", "src", "action"}:
+                    if attr_name in {"href", "src", "action", "poster"}:
                         val = normalize_url(val) or val
+                    else:
+                        val = normalize_text(val)
                     struct_part += f"[{attr_name}={val[:80]}]"
             for data_k, data_v in sorted(attrs.items()):
                 if data_k.startswith("data-") and not VOLATILE_ATTR_RE.match(data_k) and data_k not in {"data-testid", "data-product-id", "data-sku", "data-item-id"}:
@@ -311,7 +359,7 @@ class _SemanticHTMLParser(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0 or self._svg_depth > 0:
+        if self._skip_depth > 0 or self._svg_depth > 0 or self._noise_tags:
             return
         cleaned = normalize_text(data)
         if not cleaned:
@@ -373,6 +421,13 @@ class _SemanticHTMLParser(HTMLParser):
             self._svg_depth = max(0, self._svg_depth - 1)
             return
         if self._svg_depth > 0:
+            return
+        if self._noise_tags:
+            if tag in VOID_HTML_TAGS:
+                return
+            while self._noise_tags:
+                if self._noise_tags.pop() == tag:
+                    break
             return
         if tag in {"img", "canvas"}:
             return
@@ -791,14 +846,56 @@ def analyze_semantic_dom_diff(
             )
         )
 
-    if not changes and baseline_snapshot.get("text_blocks") != current_snapshot.get("text_blocks"):
-        changes.append(
-            SemanticChange(
-                change_type="text_content_changed",
-                severity="low",
-                summary="Normalized page text content changed.",
+    old_blocks = [str(b) for b in (baseline_snapshot.get("text_blocks") or [])]
+    new_blocks = [str(b) for b in (current_snapshot.get("text_blocks") or [])]
+    if old_blocks != new_blocks:
+        recorded_pairs = {
+            (str(c.old_value or ""), str(c.new_value or ""))
+            for c in changes
+            if c.old_value or c.new_value
+        }
+        sm = SequenceMatcher(None, old_blocks, new_blocks)
+        emitted_block_diffs = 0
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                continue
+            old_frag = normalize_text(" ".join(old_blocks[i1:i2]))[:200]
+            new_frag = normalize_text(" ".join(new_blocks[j1:j2]))[:200]
+            if not old_frag and not new_frag:
+                continue
+            if (old_frag, new_frag) in recorded_pairs:
+                continue
+            # Avoid duplicating an already-reported substring/item change
+            if any(
+                (old_frag and old_frag in o) or (new_frag and new_frag in n) or (o and o in old_frag and n and n in new_frag)
+                for o, n in recorded_pairs
+            ):
+                continue
+            emitted_block_diffs += 1
+            changes.append(
+                SemanticChange(
+                    change_type="text_content_changed",
+                    severity="low",
+                    summary=(
+                        f"Text modified: '{old_frag}' -> '{new_frag}'"
+                        if old_frag and new_frag
+                        else (f"Text added: '{new_frag}'" if new_frag else f"Text removed: '{old_frag}'")
+                    ),
+                    element_key=f"text_block:{i1}->{j1}",
+                    old_value=old_frag or None,
+                    new_value=new_frag or None,
+                )
             )
-        )
+            if emitted_block_diffs >= 8:
+                break
+        if not changes:
+            changes.append(
+                SemanticChange(
+                    change_type="text_content_changed",
+                    severity="low",
+                    summary="Normalized page text content changed.",
+                )
+            )
 
     return changes
 
@@ -857,6 +954,7 @@ def analyze_visual_diff(
     settings: MonitorSettings | None = None,
     visual_elements: list[dict[str, Any]] | None = None,
     dom_only_visual_hint: bool = False,
+    ignore_regions: list[tuple[int, int, int, int]] | None = None,
     ocr_fn: OcrCallable | None = None,
 ) -> tuple[float, float, list[ChangedRegion], list[dict[str, Any]]]:
     """Compare screenshots at matching dimensions via SSIM + OpenCV and run OCR only on changed regions."""
@@ -888,8 +986,18 @@ def analyze_visual_diff(
         ssim_score = float(1.0 - np.mean(abs_tmp) / 255.0)
         ssim_diff = abs_tmp
 
-    abs_diff = cv2.absdiff(gray_a, gray_b)
-    combined_mask = ((ssim_diff > 28) | (abs_diff > 18)).astype(np.uint8) * 255
+    # Include per-channel BGR pixel difference alongside grayscale SSIM so isoluminant color shifts are detected.
+    abs_diff_gray = cv2.absdiff(gray_a, gray_b)
+    abs_diff_bgr = cv2.absdiff(aligned_a, aligned_b)
+    max_channel_diff = np.max(abs_diff_bgr, axis=2)
+    combined_mask = ((ssim_diff > 28) | (abs_diff_gray > 18) | (max_channel_diff > 18)).astype(np.uint8) * 255
+    for rx, ry, rw, rh in ignore_regions or []:
+        x1 = max(0, int(rx) - 2)
+        y1 = max(0, int(ry) - 2)
+        x2 = min(w, int(rx) + int(rw) + 2)
+        y2 = min(h, int(ry) + int(rh) + 2)
+        if x2 > x1 and y2 > y1:
+            combined_mask[y1:y2, x1:x2] = 0
     changed_pixels = int(np.count_nonzero(combined_mask))
     total_pixels = max(1, h * w)
     visual_diff_ratio = round(changed_pixels / float(total_pixels), 6)
@@ -994,18 +1102,24 @@ def confirm_persistent_changes(
 
     confirmed_regions: list[ChangedRegion] = []
     if img_base is not None and img_conf is not None:
-        base_bgr, conf_bgr = _align_images(
-            cv2.cvtColor(img_base, cv2.COLOR_GRAY2BGR),
-            cv2.cvtColor(img_conf, cv2.COLOR_GRAY2BGR),
-        )
-        g_base = cv2.cvtColor(base_bgr, cv2.COLOR_BGR2GRAY)
-        g_conf = cv2.cvtColor(conf_bgr, cv2.COLOR_BGR2GRAY)
+        raw_base_bgr = cv2.imdecode(arr_base, cv2.IMREAD_COLOR)
+        raw_conf_bgr = cv2.imdecode(arr_conf, cv2.IMREAD_COLOR)
+        if raw_base_bgr is not None and raw_conf_bgr is not None:
+            base_bgr, conf_bgr = _align_images(raw_base_bgr, raw_conf_bgr)
+        else:
+            base_bgr, conf_bgr = _align_images(
+                cv2.cvtColor(img_base, cv2.COLOR_GRAY2BGR),
+                cv2.cvtColor(img_conf, cv2.COLOR_GRAY2BGR),
+            )
         for region in initial_regions:
-            x2 = min(g_base.shape[1], region.x + region.width)
-            y2 = min(g_base.shape[0], region.y + region.height)
+            x2 = min(base_bgr.shape[1], region.x + region.width)
+            y2 = min(base_bgr.shape[0], region.y + region.height)
             if x2 <= region.x or y2 <= region.y:
                 continue
-            roi_diff = cv2.absdiff(g_base[region.y : y2, region.x : x2], g_conf[region.y : y2, region.x : x2])
+            roi_diff = np.max(
+                cv2.absdiff(base_bgr[region.y : y2, region.x : x2], conf_bgr[region.y : y2, region.x : x2]),
+                axis=2,
+            )
             persistent_ratio = float(np.count_nonzero(roi_diff > 18)) / float(max(1, roi_diff.size))
             if persistent_ratio >= 0.01:
                 region.confirmed = True
@@ -1073,11 +1187,19 @@ VOID_HTML_TAGS: frozenset[str] = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
 AD_NOISE_RE = re.compile(
-    r"(?:^|[\s_-])(?:ad-slot|ad-banner|ad-container|ad-unit|advertisement|advert|adsbygoogle|google_ads|sponsored-ad|doubleclick|taboola|outbrain)(?:$|[\s_-])",
+    r"(?:^|[\s_-])(?:ad-slot|ad-banner|ad-container|ad-unit|advertisement|advert|adsbygoogle|google_ads|sponsored-ad|doubleclick|taboola|outbrain|googletagmanager|google-analytics)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+LOADING_PLACEHOLDER_RE = re.compile(
+    r"(?:^|[\s_-])(?:skeleton(?:-loader|-box)?|loading-placeholder|shimmer(?:-box)?|loading-spinner)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+ANALYTICS_URL_HINT_RE = re.compile(
+    r"(?:googletagmanager\.com|google-analytics\.com|doubleclick\.net|connect\.facebook\.net|hotjar\.com|mixpanel\.com|segment\.com/analytics)",
     re.IGNORECASE,
 )
 VOLATILE_ATTR_RE = re.compile(
-    r"^(?:nonce|data-csrf.*|data-session.*|data-token.*|data-nonce.*|data-timestamp.*|data-render-id|data-reactid|data-ad-.*)$",
+    r"^(?:nonce|data-csrf.*|data-session.*|data-token.*|data-nonce.*|data-timestamp.*|data-gtm.*|data-analytics.*|data-render-id|data-reactid|data-ad-.*)$",
     re.IGNORECASE,
 )
 VOLATILE_CAROUSEL_CLASS_RE = re.compile(
@@ -1229,10 +1351,16 @@ class _Phase3DOMParser(HTMLParser):
     def _is_ad_noise(tag: str, attrs: dict[str, str]) -> bool:
         if tag == "ins" and "adsbygoogle" in (attrs.get("class") or "").lower():
             return True
+        if attrs.get("aria-busy", "").lower() == "true":
+            return True
+        if tag in {"img", "iframe", "script"}:
+            src_val = attrs.get("src") or attrs.get("data-src") or ""
+            if src_val and ANALYTICS_URL_HINT_RE.search(src_val):
+                return True
         blob = " ".join(
             filter(None, [attrs.get("id"), attrs.get("class"), attrs.get("aria-label"), attrs.get("data-testid")])
         )
-        return bool(blob and AD_NOISE_RE.search(blob))
+        return bool(blob and (AD_NOISE_RE.search(blob) or LOADING_PLACEHOLDER_RE.search(blob)))
 
     @staticmethod
     def _clean_attrs(attrs: dict[str, str]) -> dict[str, str]:
@@ -1807,51 +1935,91 @@ _STYLE_DECL_RE = re.compile(r"([a-zA-Z-]+)\s*:\s*([^;]+)")
 
 
 class _ResourceStyleParser(HTMLParser):
-    """Lightweight HTML parser extracting CSS stylesheets, inline styles, and image URLs."""
+    """Lightweight HTML parser extracting CSS stylesheets, inline styles, fonts/scripts/media, SVGs, and images."""
 
     def __init__(self, base_url: str = "") -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self._in_style = False
         self._style_buf: list[str] = []
+        self._in_svg = 0
+        self._svg_buf: list[str] = []
         self.stylesheets: list[str] = []
         self.inline_style_blocks: list[str] = []
         self.images: list[str] = []
+        self.other_resources: list[str] = []
+        self.svg_signatures: list[str] = []
         self.inline_styles: list[dict[str, str]] = []
         self._seen_stylesheets: set[str] = set()
         self._seen_images: set[str] = set()
+        self._seen_other_resources: set[str] = set()
 
     def _norm_asset_url(self, raw: str | None) -> str | None:
         if not raw:
             return None
         cleaned = raw.strip()
-        if not cleaned or cleaned.startswith(("data:image/svg+xml", "javascript:")):
-            if cleaned.startswith("data:"):
-                return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+        if not cleaned or cleaned.startswith(("javascript:")):
             return None
+        if cleaned.startswith("data:"):
+            return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
         resolved = urljoin(self.base_url, cleaned) if self.base_url else cleaned
+        if ANALYTICS_URL_HINT_RE.search(resolved):
+            return None
         return normalize_url(resolved) or resolved
+
+    def _add_other_resource(self, kind: str, raw_url: str | None) -> None:
+        norm = self._norm_asset_url(raw_url)
+        if not norm:
+            return
+        entry = f"{kind}:{norm}"
+        if entry not in self._seen_other_resources:
+            self._seen_other_resources.add(entry)
+            self.other_resources.append(entry)
 
     def _collect_css_urls(self, css_text: str) -> None:
         for match in _CSS_URL_RE.finditer(css_text):
-            norm = self._norm_asset_url(match.group(1))
-            if norm and norm not in self._seen_images:
+            raw = match.group(1)
+            norm = self._norm_asset_url(raw)
+            if not norm:
+                continue
+            low = norm.lower()
+            if any(ext in low for ext in (".woff2", ".woff", ".ttf", ".otf", ".eot")):
+                self._add_other_resource("font", norm)
+            elif norm not in self._seen_images:
                 self._seen_images.add(norm)
                 self.images.append(norm)
 
     def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         attrs = {k.lower(): (v or "") for k, v in attrs_list}
+        if tag == "svg":
+            self._in_svg += 1
+            kept = " ".join(f"{k}={attrs[k]}" for k in sorted(attrs) if not VOLATILE_ATTR_RE.match(k))
+            self._svg_buf.append(f"<svg {kept}>")
+            return
+        if self._in_svg > 0:
+            kept = " ".join(f"{k}={attrs[k]}" for k in sorted(attrs))
+            self._svg_buf.append(f"<{tag} {kept}>")
+            return
         if tag == "style":
             self._in_style = True
             self._style_buf = []
         elif tag == "link":
             rel = attrs.get("rel", "").lower()
-            if "stylesheet" in rel or attrs.get("as", "").lower() == "style":
+            as_attr = attrs.get("as", "").lower()
+            if "stylesheet" in rel or as_attr == "style":
                 norm = self._norm_asset_url(attrs.get("href"))
                 if norm and norm not in self._seen_stylesheets:
                     self._seen_stylesheets.add(norm)
                     self.stylesheets.append(norm)
+            elif "icon" in rel or as_attr in {"font", "image"} or "preload" in rel:
+                self._add_other_resource(as_attr or "link", attrs.get("href"))
+        elif tag == "script" and attrs.get("src"):
+            self._add_other_resource("script", attrs.get("src"))
+        elif tag == "video":
+            for attr in ("src", "poster"):
+                if attrs.get(attr):
+                    self._add_other_resource(f"video_{attr}", attrs.get(attr))
         elif tag == "img":
             for attr in ("src", "data-src"):
                 norm = self._norm_asset_url(attrs.get(attr))
@@ -1892,9 +2060,21 @@ class _ResourceStyleParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_style:
             self._style_buf.append(data)
+        elif self._in_svg > 0 and data.strip():
+            self._svg_buf.append(" ".join(data.split()))
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "style" and self._in_style:
+        tl = tag.lower()
+        if self._in_svg > 0:
+            self._svg_buf.append(f"</{tl}>")
+            if tl == "svg":
+                self._in_svg = max(0, self._in_svg - 1)
+                if self._in_svg == 0:
+                    sig = hashlib.sha256("".join(self._svg_buf).encode("utf-8")).hexdigest()[:24]
+                    self.svg_signatures.append(sig)
+                    self._svg_buf = []
+            return
+        if tl == "style" and self._in_style:
             self._in_style = False
             css_text = " ".join("".join(self._style_buf).split())
             if css_text:
@@ -1928,6 +2108,17 @@ def _normalize_css_color(raw_val: str | None) -> str:
     return val
 
 
+def _color_channel_distance(color_a: str, color_b: str) -> int | None:
+    """Return max per-channel (R/G/B) distance for two #rrggbb colors, or None if not opaque hex."""
+    if not (re.fullmatch(r"#[0-9a-f]{6}", color_a) and re.fullmatch(r"#[0-9a-f]{6}", color_b)):
+        return None
+    return max(
+        abs(int(color_a[1:3], 16) - int(color_b[1:3], 16)),
+        abs(int(color_a[3:5], 16) - int(color_b[3:5], 16)),
+        abs(int(color_a[5:7], 16) - int(color_b[5:7], 16)),
+    )
+
+
 def extract_resource_and_style_fingerprints(
     html: str,
     *,
@@ -1943,7 +2134,7 @@ def extract_resource_and_style_fingerprints(
     live_images: list[str] = []
     stylesheet_rules_hashes: list[str] = []
     seen_live_imgs = set(parser.images)
-    for entry in (live_styles or [])[:220]:
+    for entry in (live_styles or [])[:350]:
         sel = str(entry.get("selector") or entry.get("tag") or "el")[:100]
         rules_hash = str(entry.get("stylesheetRulesHash") or "").strip()
         if rules_hash and rules_hash not in stylesheet_rules_hashes:
@@ -1953,15 +2144,25 @@ def extract_resource_and_style_fingerprints(
             "color": _normalize_css_color(str(entry.get("color") or "")),
             "backgroundColor": _normalize_css_color(str(entry.get("backgroundColor") or "")),
             "borderColor": _normalize_css_color(str(entry.get("borderColor") or "")),
+            "borderWidth": str(entry.get("borderWidth") or ""),
+            "borderRadius": str(entry.get("borderRadius") or ""),
+            "boxShadow": str(entry.get("boxShadow") or ""),
             "backgroundImage": str(entry.get("backgroundImage") or ""),
             "fontFamily": str(entry.get("fontFamily") or ""),
             "fontSize": str(entry.get("fontSize") or ""),
             "fontWeight": str(entry.get("fontWeight") or ""),
+            "textAlign": str(entry.get("textAlign") or ""),
             "padding": str(entry.get("padding") or ""),
             "margin": str(entry.get("margin") or ""),
             "width": str(entry.get("width") or ""),
             "height": str(entry.get("height") or ""),
+            "position": str(entry.get("position") or ""),
             "display": str(entry.get("display") or ""),
+            "flexDirection": str(entry.get("flexDirection") or ""),
+            "justifyContent": str(entry.get("justifyContent") or ""),
+            "alignItems": str(entry.get("alignItems") or ""),
+            "gap": str(entry.get("gap") or ""),
+            "gridTemplateColumns": str(entry.get("gridTemplateColumns") or ""),
             "visibility": str(entry.get("visibility") or ""),
             "opacity": str(entry.get("opacity") or ""),
             "imgDimensions": str(entry.get("imgDimensions") or ""),
@@ -1983,6 +2184,8 @@ def extract_resource_and_style_fingerprints(
 
     all_images = sorted(set(parser.images) | set(live_images))
     stylesheets = sorted(parser.stylesheets)
+    other_resources = sorted(parser.other_resources)
+    svg_signatures = list(parser.svg_signatures)
     style_blocks = sorted(parser.inline_style_blocks)
     inline_styles = sorted(parser.inline_styles, key=lambda x: (x["selector"], x["style"]))[:200]
     stylesheet_rules_hashes.sort()
@@ -1995,12 +2198,15 @@ def extract_resource_and_style_fingerprints(
             "stylesheet_rules_hashes": stylesheet_rules_hashes,
         }
     )
-    image_hash = _canonical_sha256(all_images)
+    image_hash = _canonical_sha256(
+        {"images": all_images, "other_resources": other_resources, "svg_signatures": svg_signatures}
+    )
     visual_style_hash = _canonical_sha256(
         {
             "inline_styles": inline_styles,
             "live_styles": normalized_live_styles,
             "stylesheet_rules_hashes": stylesheet_rules_hashes,
+            "svg_signatures": svg_signatures,
         }
     )
     resources_hash = _canonical_sha256(
@@ -2016,6 +2222,8 @@ def extract_resource_and_style_fingerprints(
         "inline_style_blocks": style_blocks,
         "inline_styles": inline_styles,
         "images": all_images,
+        "other_resources": other_resources,
+        "svg_signatures": svg_signatures,
         "live_styles": normalized_live_styles,
         "css_hash": css_hash,
         "image_hash": image_hash,
@@ -2882,20 +3090,52 @@ def compare_visual_resources_and_styles(
                 }
             )
 
+        prev_other = set(prev_res.get("other_resources") or [])
+        curr_other = set(curr_res.get("other_resources") or [])
+        if prev_other != curr_other:
+            changes.append(
+                {
+                    "kind": "resource_changed",
+                    "detail": "Page font, icon, script, or media resource URL(s) changed.",
+                    "before": sorted(prev_other - curr_other)[:10],
+                    "after": sorted(curr_other - prev_other)[:10],
+                }
+            )
+
+        if (prev_res.get("svg_signatures") or []) != (curr_res.get("svg_signatures") or []):
+            changes.append(
+                {
+                    "kind": "image_replaced",
+                    "detail": "Inline SVG graphic content or styling changed.",
+                    "before": (prev_res.get("svg_signatures") or [])[:5],
+                    "after": (curr_res.get("svg_signatures") or [])[:5],
+                }
+            )
+
         prev_live = {x.get("selector", ""): x for x in (prev_res.get("live_styles") or [])}
         curr_live = {x.get("selector", ""): x for x in (curr_res.get("live_styles") or [])}
         prop_specs: list[tuple[str, str, str, str]] = [
             ("backgroundColor", "background-color", "color_or_background_changed", "CSS property 'background-color' changed"),
             ("color", "color", "color_or_background_changed", "CSS property 'color' changed"),
             ("borderColor", "border-color", "color_or_background_changed", "CSS property 'border-color' changed"),
+            ("borderWidth", "border-width", "css_changed", "CSS property 'border-width' changed"),
+            ("borderRadius", "border-radius", "css_changed", "CSS property 'border-radius' changed"),
+            ("boxShadow", "box-shadow", "css_changed", "CSS property 'box-shadow' changed"),
             ("fontSize", "font-size", "font_changed", "CSS property 'font-size' changed"),
             ("fontFamily", "font-family", "font_changed", "CSS property 'font-family' changed"),
             ("fontWeight", "font-weight", "font_changed", "CSS property 'font-weight' changed"),
+            ("textAlign", "text-align", "css_changed", "CSS property 'text-align' changed"),
             ("padding", "padding", "css_changed", "CSS property 'padding' changed"),
             ("margin", "margin", "css_changed", "CSS property 'margin' changed"),
             ("width", "width", "css_changed", "CSS property 'width' changed"),
             ("height", "height", "css_changed", "CSS property 'height' changed"),
+            ("position", "position", "css_changed", "CSS property 'position' changed"),
             ("display", "display", "visibility_style_changed", "CSS property 'display' changed"),
+            ("flexDirection", "flex-direction", "css_changed", "CSS property 'flex-direction' changed"),
+            ("justifyContent", "justify-content", "css_changed", "CSS property 'justify-content' changed"),
+            ("alignItems", "align-items", "css_changed", "CSS property 'align-items' changed"),
+            ("gap", "gap", "css_changed", "CSS property 'gap' changed"),
+            ("gridTemplateColumns", "grid-template-columns", "css_changed", "CSS property 'grid-template-columns' changed"),
             ("visibility", "visibility", "visibility_style_changed", "CSS property 'visibility' changed"),
             ("opacity", "opacity", "visibility_style_changed", "CSS property 'opacity' changed"),
         ]
@@ -2908,6 +3148,11 @@ def compare_visual_resources_and_styles(
                 if field_key in {"backgroundColor", "color", "borderColor"}:
                     p_val = _normalize_css_color(p_val)
                     c_val = _normalize_css_color(c_val)
+                    if p_val != c_val and not (visual_diff and visual_diff.get("has_pixel_changes")):
+                        c_dist = _color_channel_distance(p_val, c_val)
+                        if c_dist is not None and c_dist <= 2:
+                            # Ignore sub-perceptual 1-2 unit transition/compositor rounding drift (e.g. #dceafe vs #dbeafe).
+                            continue
                 if p_val != c_val:
                     changes.append(
                         {
@@ -3216,7 +3461,7 @@ def classify_snapshot_changes(
                     first_sel,
                 )
             )
-        if kinds & {"css_changed", "color_or_background_changed", "font_changed", "visual_pixel_changed"}:
+        if kinds & {"css_changed", "color_or_background_changed", "font_changed", "visual_pixel_changed", "resource_changed"}:
             detail_parts = []
             if "color_or_background_changed" in kinds:
                 detail_parts.append("color/background")
@@ -3224,6 +3469,8 @@ def classify_snapshot_changes(
                 detail_parts.append("font")
             if "css_changed" in kinds:
                 detail_parts.append("CSS")
+            if "resource_changed" in kinds:
+                detail_parts.append("resources")
             if "visual_pixel_changed" in kinds:
                 detail_parts.append("rendered pixels")
             candidates.append(
@@ -3520,7 +3767,9 @@ def generate_visual_diff_evidence(
     aligned_a, aligned_b = _align_images(raw_a, raw_b)
     gray_a = cv2.cvtColor(aligned_a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(aligned_b, cv2.COLOR_BGR2GRAY)
-    pixel_mask = cv2.absdiff(gray_a, gray_b) > 18
+    pixel_mask = (cv2.absdiff(gray_a, gray_b) > 18) | (
+        np.max(cv2.absdiff(aligned_a, aligned_b), axis=2) > 18
+    )
 
     diff_canvas = aligned_b.copy()
     if regions:
