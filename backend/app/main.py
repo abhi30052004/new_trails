@@ -63,6 +63,12 @@ from .database import (
     list_executions,
 )
 
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
 logger = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_.-]+\.png$")
 _SAFE_EXECUTION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
@@ -94,10 +100,19 @@ monitor_scheduler = MonitorScheduler(
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Initialize Neon PostgreSQL stores and manage the capture/monitoring runtimes."""
     settings = get_settings()
-    try:
+
+    def _init_stores() -> Any:
         init_db(settings.database_url)
         monitor_storage.init_db()
-        monitor_storage.recover_stale_running_jobs()
+        return monitor_storage.recover_stale_running_jobs()
+
+    try:
+        recovery = await asyncio.to_thread(_init_stores)
+        logger.info(
+            "Neon PostgreSQL initialized (%s); stale_recovery=%s",
+            describe_database_target(settings.database_url),
+            recovery,
+        )
     except Exception:
         logger.exception("Failed to initialize Neon PostgreSQL during startup; health endpoint will report degraded.")
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
@@ -120,39 +135,82 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+cors_origins, cors_origin_regex = get_cors_settings()
+
+
+def _cors_headers(request: Request) -> dict[str, str]:
+    return cors_headers_for_origin(
+        request.headers.get("origin"),
+        cors_origins,
+        cors_origin_regex,
+    )
+
 
 @app.exception_handler(PoolTimeout)
-async def _handle_pool_timeout(_request: Request, exc: PoolTimeout) -> JSONResponse:
-    logger.warning("Neon connection pool exhausted: %s", exc)
+async def _handle_pool_timeout(request: Request, exc: PoolTimeout) -> JSONResponse:
+    logger.warning("Neon connection pool exhausted on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         status_code=503,
         content={"detail": "Database connection pool is busy; please retry shortly."},
+        headers=_cors_headers(request),
     )
 
 
 @app.exception_handler(psycopg.OperationalError)
 @app.exception_handler(psycopg.InterfaceError)
-async def _handle_db_operational_error(_request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Neon PostgreSQL connection error during request: %s", exc)
+async def _handle_db_operational_error(request: Request, exc: Exception) -> JSONResponse:
+    sqlstate = getattr(exc, "sqlstate", None)
+    logger.exception(
+        "Neon PostgreSQL connection error on %s %s (sqlstate=%s): %s",
+        request.method,
+        request.url.path,
+        sqlstate,
+        exc,
+    )
     return JSONResponse(
         status_code=503,
         content={"detail": "Database connection temporarily unavailable; please retry."},
+        headers=_cors_headers(request),
+    )
+
+
+@app.exception_handler(psycopg.Error)
+async def _handle_db_error(request: Request, exc: psycopg.Error) -> JSONResponse:
+    sqlstate = getattr(exc, "sqlstate", None)
+    logger.exception(
+        "Neon PostgreSQL query error on %s %s (%s, sqlstate=%s): %s",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+        sqlstate,
+        exc,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Database error ({type(exc).__name__})."},
+        headers=_cors_headers(request),
+    )
+
+
+@app.exception_handler(HTTPException)
+async def _handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:
+    headers = {**(exc.headers or {}), **_cors_headers(request)}
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=headers,
     )
 
 
 @app.exception_handler(Exception)
 async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, exc)
-    headers = cors_headers_for_origin(
-        request.headers.get("origin"),
-        cors_origins,
-        cors_origin_regex,
-    )
     return JSONResponse(
         status_code=500,
         content={"detail": f"Internal server error ({type(exc).__name__})."},
-        headers=headers,
+        headers=_cors_headers(request),
     )
+
 
 # Keep screenshot capture, site discovery, and change monitoring under one FastAPI application.
 app.include_router(
@@ -170,7 +228,6 @@ app.include_router(
     )
 )
 
-cors_origins, cors_origin_regex = get_cors_settings()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,

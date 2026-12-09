@@ -1785,10 +1785,11 @@ export function ScreenshotLightboxModal({
       resolveMonitorAssetUrl(pageDiffUrl);
     const controller = new AbortController();
     let cancelled = false;
+    let probe: HTMLImageElement | null = null;
     if (refSrc) {
-      const probe = new window.Image();
+      probe = new window.Image();
       probe.onload = () => {
-        if (!cancelled && probe.naturalWidth > 0) {
+        if (!cancelled && probe && probe.naturalWidth > 0) {
           setProbedRefWidth(probe.naturalWidth);
         }
       };
@@ -1798,6 +1799,10 @@ export function ScreenshotLightboxModal({
       setEvidence(null);
       return () => {
         cancelled = true;
+        if (probe) {
+          probe.onload = null;
+          probe.onerror = null;
+        }
         controller.abort();
       };
     }
@@ -1810,6 +1815,10 @@ export function ScreenshotLightboxModal({
       });
     return () => {
       cancelled = true;
+      if (probe) {
+        probe.onload = null;
+        probe.onerror = null;
+      }
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

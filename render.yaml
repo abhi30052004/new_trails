@@ -24,15 +24,15 @@ services:
       - key: SCRAPER_ALLOW_PRIVATE_URLS
         value: "false"
       - key: SCRAPER_MAX_CONCURRENT_CAPTURES
-        value: "2"
+        value: "1"
       - key: CHANGE_MONITOR_MAX_CONCURRENT_CHECKS
-        value: "2"
-      # Set FRONTEND_URL to your production Vercel URL, e.g. https://frontend-ashen-pi-40.vercel.app
+        value: "1"
+      # Production Vercel URL
       - key: FRONTEND_URL
-        value: https://frontend-ashen-pi-40.vercel.app
-      # Optional comma-separated list of allowed frontend origins
+        value: https://new-trails.vercel.app
+      # Exact allowed frontend origin(s)
       - key: CORS_ORIGINS
-        value: https://frontend-ashen-pi-40.vercel.app
-      # Allows Vercel preview deployments (*.vercel.app); tighten in production if desired
+        value: https://new-trails.vercel.app
+      # Optional regex for Vercel preview deployments (leave empty to allow exact origin only)
       - key: CORS_ORIGIN_REGEX
-        value: https://.*\.vercel\.app
+        value: ""

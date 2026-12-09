@@ -49,7 +49,7 @@ def load_env_file(env_path: Path | None = None) -> None:
 load_env_file()
 
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
-    "https://frontend-ashen-pi-40.vercel.app",
+    "https://new-trails.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:4173",
@@ -279,7 +279,11 @@ def cors_headers_for_origin(
     if normalized in allowed_origins or (
         allowed_origin_regex and re.fullmatch(allowed_origin_regex, normalized)
     ):
-        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+        return {
+            "Access-Control-Allow-Origin": normalized,
+            "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+            "Vary": "Origin",
+        }
     return {}
 
 

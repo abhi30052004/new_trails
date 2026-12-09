@@ -95,9 +95,9 @@ def create_monitor_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
-            resolved_storage.init_db()
+            await asyncio.to_thread(resolved_storage.init_db)
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("Failed to initialize Neon PostgreSQL in standalone server.")
         try:
             yield
         finally:
@@ -114,20 +114,58 @@ def create_monitor_app(
         lifespan=lifespan,
     )
 
+    cors_origins, cors_origin_regex = get_cors_settings()
+
+    def _cors_headers(request: Request) -> dict[str, str]:
+        return cors_headers_for_origin(
+            request.headers.get("origin"),
+            cors_origins,
+            cors_origin_regex,
+        )
+
     @monitor_app.exception_handler(PoolTimeout)
-    async def _handle_pool_timeout(_request: Request, _exc: PoolTimeout) -> JSONResponse:
+    async def _handle_pool_timeout(request: Request, exc: PoolTimeout) -> JSONResponse:
+        logging.getLogger(__name__).warning("Neon pool exhausted on %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(
             status_code=503,
             content={"detail": "Database connection pool is busy; please retry shortly."},
+            headers=_cors_headers(request),
         )
 
     @monitor_app.exception_handler(psycopg.OperationalError)
     @monitor_app.exception_handler(psycopg.InterfaceError)
-    async def _handle_db_operational_error(_request: Request, exc: Exception) -> JSONResponse:
-        logging.getLogger(__name__).exception("Neon PostgreSQL connection error: %s", exc)
+    async def _handle_db_operational_error(request: Request, exc: Exception) -> JSONResponse:
+        logging.getLogger(__name__).exception(
+            "Neon PostgreSQL connection error on %s %s: %s", request.method, request.url.path, exc
+        )
         return JSONResponse(
             status_code=503,
             content={"detail": "Database connection temporarily unavailable; please retry."},
+            headers=_cors_headers(request),
+        )
+
+    @monitor_app.exception_handler(psycopg.Error)
+    async def _handle_db_error(request: Request, exc: psycopg.Error) -> JSONResponse:
+        logging.getLogger(__name__).exception(
+            "Neon PostgreSQL query error on %s %s (%s): %s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            exc,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Database error ({type(exc).__name__})."},
+            headers=_cors_headers(request),
+        )
+
+    @monitor_app.exception_handler(HTTPException)
+    async def _handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:
+        headers = {**(exc.headers or {}), **_cors_headers(request)}
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=headers,
         )
 
     @monitor_app.exception_handler(Exception)
@@ -135,18 +173,12 @@ def create_monitor_app(
         logging.getLogger(__name__).exception(
             "Unhandled error on %s %s: %s", request.method, request.url.path, exc
         )
-        headers = cors_headers_for_origin(
-            request.headers.get("origin"),
-            cors_origins,
-            cors_origin_regex,
-        )
         return JSONResponse(
             status_code=500,
             content={"detail": f"Internal server error ({type(exc).__name__})."},
-            headers=headers,
+            headers=_cors_headers(request),
         )
 
-    cors_origins, cors_origin_regex = get_cors_settings()
     monitor_app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,

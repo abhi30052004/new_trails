@@ -66,7 +66,7 @@ export default function App() {
   const [submittingScan, setSubmittingScan] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [backendConnected, setBackendConnected] = useState<boolean>(true);
-  const [pollFailureCount, setPollFailureCount] = useState(0);
+  const [pollEpoch, setPollEpoch] = useState(0);
   const [lightboxState, setLightboxState] = useState<{
     page: ScanPageResultRecord;
     mode: LightboxMode;
@@ -79,10 +79,12 @@ export default function App() {
   const [resetCounter, setResetCounter] = useState(0);
 
   const mountedRef = useRef(true);
+  const actionControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      actionControllerRef.current?.abort();
     };
   }, []);
 
@@ -165,8 +167,10 @@ export default function App() {
   );
 
   const loadInventory = useCallback(
-    async (signal?: AbortSignal): Promise<boolean> => {
-      setInventoryLoading(true);
+    async (signal?: AbortSignal, options?: { silent?: boolean }): Promise<boolean> => {
+      if (!options?.silent) {
+        setInventoryLoading(true);
+      }
       try {
         const res = await fetchPagesOverview(
           {
@@ -191,7 +195,7 @@ export default function App() {
         }
         return false;
       } finally {
-        if (mountedRef.current && !signal?.aborted) {
+        if (mountedRef.current && !signal?.aborted && !options?.silent) {
           setInventoryLoading(false);
         }
       }
@@ -279,6 +283,8 @@ export default function App() {
 
   const selectedScanIdRef = useRef<string | null>(selectedScanId);
   selectedScanIdRef.current = selectedScanId;
+  const selectedScanRef = useRef<ScanRunRecord | null>(selectedScan);
+  selectedScanRef.current = selectedScan;
   const loadScansAndSitesRef = useRef(loadScansAndSites);
   loadScansAndSitesRef.current = loadScansAndSites;
   const loadInventoryRef = useRef(loadInventory);
@@ -291,10 +297,6 @@ export default function App() {
   // Sequential, visibility-aware polling with AbortController and exponential backoff
   useEffect(() => {
     if (!isPollingActive) {
-      setPollFailureCount(0);
-      return;
-    }
-    if (pollFailureCount >= MAX_CONSECUTIVE_POLL_FAILURES) {
       return;
     }
 
@@ -302,7 +304,7 @@ export default function App() {
     let timerId: number | null = null;
     let activeController: AbortController | null = null;
     let inFlight = false;
-    let failures = pollFailureCount;
+    let failures = 0;
 
     const clearTimer = () => {
       if (timerId !== null) {
@@ -329,10 +331,17 @@ export default function App() {
 
       try {
         const currentScanId = selectedScanIdRef.current;
+        const currentDetail = selectedScanRef.current;
+        const shouldPollDetail =
+          Boolean(currentScanId) &&
+          (currentDetail === null ||
+            currentDetail.scan_id !== currentScanId ||
+            currentDetail.status === "running");
+
         const results = await Promise.all([
           loadScansAndSitesRef.current(signal),
-          loadInventoryRef.current(signal),
-          currentScanId
+          loadInventoryRef.current(signal, { silent: true }),
+          shouldPollDetail && currentScanId
             ? loadSelectedDetailRef.current(currentScanId, signal)
             : Promise.resolve(true),
         ]);
@@ -340,17 +349,13 @@ export default function App() {
 
         const allOk = results.every(Boolean);
         if (allOk) {
-          if (failures !== 0) {
-            failures = 0;
-            if (mountedRef.current) setPollFailureCount(0);
-          }
+          failures = 0;
           const baseMs = anyScanRunningRef.current
             ? ACTIVE_SCAN_POLL_MS
             : BACKGROUND_QUEUE_POLL_MS;
           scheduleNext(baseMs);
         } else {
           failures += 1;
-          if (mountedRef.current) setPollFailureCount(failures);
           if (failures < MAX_CONSECUTIVE_POLL_FAILURES) {
             const baseMs = anyScanRunningRef.current
               ? ACTIVE_SCAN_POLL_MS
@@ -375,12 +380,9 @@ export default function App() {
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    const initialDelay =
-      failures > 0
-        ? Math.min(MAX_BACKOFF_MS, ACTIVE_SCAN_POLL_MS * 2 ** (failures - 1))
-        : anyScanRunning
-          ? ACTIVE_SCAN_POLL_MS
-          : BACKGROUND_QUEUE_POLL_MS;
+    const initialDelay = anyScanRunning
+      ? ACTIVE_SCAN_POLL_MS
+      : BACKGROUND_QUEUE_POLL_MS;
     if (!document.hidden) {
       scheduleNext(initialDelay);
     }
@@ -391,31 +393,38 @@ export default function App() {
       activeController?.abort();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [isPollingActive, pollFailureCount]);
+  }, [isPollingActive, pollEpoch]);
 
   const handleManualRefresh = useCallback(() => {
-    setPollFailureCount(0);
-    void checkBackendHealth();
-    void loadScansAndSites();
-    void loadInventory();
+    actionControllerRef.current?.abort();
+    const controller = new AbortController();
+    actionControllerRef.current = controller;
+    const { signal } = controller;
+    setPollEpoch((e) => e + 1);
+    void checkBackendHealth(signal);
+    void loadScansAndSites(signal);
+    void loadInventory(signal);
     if (selectedScanId) {
-      void loadSelectedDetail(selectedScanId);
+      void loadSelectedDetail(selectedScanId, signal);
     }
   }, [checkBackendHealth, loadScansAndSites, loadInventory, loadSelectedDetail, selectedScanId]);
 
   const handleStartScan = async (payload: ScanStartPayload) => {
     setSubmittingScan(true);
     setScanError(null);
-    setPollFailureCount(0);
+    setPollEpoch((e) => e + 1);
     try {
       const created = await startScan(payload);
       if (!mountedRef.current) return;
+      actionControllerRef.current?.abort();
+      const controller = new AbortController();
+      actionControllerRef.current = controller;
       setScans((prev) => [created, ...prev]);
       setSelectedScanId(created.scan_id);
       setSelectedScan(created);
       setScanPages([]);
-      void loadScansAndSites();
-      void loadInventory();
+      void loadScansAndSites(controller.signal);
+      void loadInventory(controller.signal, { silent: true });
     } catch (err) {
       if (mountedRef.current) {
         setScanError(err instanceof Error ? err.message : "Failed to start scan.");

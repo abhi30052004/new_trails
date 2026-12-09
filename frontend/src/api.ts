@@ -80,10 +80,11 @@ export function isAbortError(err: unknown): boolean {
   );
 }
 
-const DEFAULT_GET_TIMEOUT_MS = 20000;
+const DEFAULT_GET_TIMEOUT_MS = 35000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 120000;
 const COLD_START_RETRY_STATUSES = new Set([502, 503, 504]);
 const MAX_GET_COLD_START_RETRIES = 2;
+const MAX_GET_NETWORK_RETRIES = 1;
 const COLD_START_RETRY_DELAYS_MS = [1500, 3000];
 
 interface InflightEntry<T> {
@@ -152,10 +153,16 @@ async function fetchJsonOnceWithTimeout<T>(
   if (callerSignal?.aborted) {
     throw createAbortError();
   }
+  let timedOut = false;
   const onCallerAbort = () => controller.abort();
   callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   const timeoutId =
-    timeoutMs > 0 ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
   try {
     const response = await fetch(url, {
@@ -177,18 +184,24 @@ async function fetchJsonOnceWithTimeout<T>(
       throw new ApiError(message, response.status);
     }
     return (await response.json()) as T;
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new ApiError("Request timed out while waiting for backend.", 504);
+    }
+    throw err;
   } finally {
     if (timeoutId !== null) window.clearTimeout(timeoutId);
     callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 }
 
-function isTransientColdStartError(err: unknown): boolean {
+function isTransientColdStartError(err: unknown, attempt: number): boolean {
   if (err instanceof ApiError) {
-    return COLD_START_RETRY_STATUSES.has(err.status);
+    return COLD_START_RETRY_STATUSES.has(err.status) && attempt < MAX_GET_COLD_START_RETRIES;
   }
-  // Browser network failures (e.g. Render waking up / dropped connection) surface as TypeError
-  return err instanceof TypeError;
+  // Browser network failures (e.g. Render waking up / dropped connection) surface as TypeError;
+  // bound to 1 retry so CORS/offline failures do not trigger request storms.
+  return err instanceof TypeError && attempt < MAX_GET_NETWORK_RETRIES;
 }
 
 async function fetchJsonWithTimeout<T>(
@@ -198,7 +211,7 @@ async function fetchJsonWithTimeout<T>(
 ): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const callerSignal = init?.signal ?? undefined;
-  const maxRetries = method === "GET" ? MAX_GET_COLD_START_RETRIES : 0;
+  const allowRetry = method === "GET";
 
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -207,7 +220,7 @@ async function fetchJsonWithTimeout<T>(
       if (isAbortError(err) || callerSignal?.aborted) {
         throw err;
       }
-      if (attempt >= maxRetries || !isTransientColdStartError(err)) {
+      if (!allowRetry || !isTransientColdStartError(err, attempt)) {
         throw err;
       }
       const delayMs = COLD_START_RETRY_DELAYS_MS[attempt] ?? 3000;

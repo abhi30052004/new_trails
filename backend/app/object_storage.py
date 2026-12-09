@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -16,6 +17,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -129,11 +132,28 @@ def run_with_db_retry(
     for attempt in range(total_attempts):
         try:
             return fn()
-        except PoolTimeout:
+        except PoolTimeout as exc:
+            logger.warning("Neon PostgreSQL connection pool timeout: %s", exc)
             raise
-        except (psycopg.OperationalError, psycopg.InterfaceError):
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
             if attempt + 1 >= total_attempts:
+                logger.error(
+                    "Neon PostgreSQL operation failed after %d attempt(s) (%s, sqlstate=%s): %s",
+                    total_attempts,
+                    type(exc).__name__,
+                    sqlstate,
+                    exc,
+                )
                 raise
+            logger.warning(
+                "Transient Neon PostgreSQL connection error (attempt %d/%d, %s, sqlstate=%s): %s; retrying",
+                attempt + 1,
+                total_attempts,
+                type(exc).__name__,
+                sqlstate,
+                exc,
+            )
             if retry_delay_seconds > 0:
                 time.sleep(retry_delay_seconds * (attempt + 1))
     raise AssertionError("Unreachable")
@@ -202,8 +222,15 @@ def get_pool(database_url: str | None = None) -> ConnectionPool:
 def get_connection(database_url: str | None = None) -> Iterator[psycopg.Connection[dict[str, Any]]]:
     """Borrow a pooled Neon PostgreSQL connection inside a commit/rollback context."""
     pool = get_pool(database_url)
-    with pool.connection() as conn:
-        yield conn
+    try:
+        with pool.connection() as conn:
+            yield conn
+    except PoolTimeout:
+        try:
+            logger.warning("Neon pool exhausted for %s; stats=%s", describe_database_target(database_url), pool.get_stats())
+        except Exception:
+            pass
+        raise
 
 
 def close_all_pools() -> None:
@@ -229,7 +256,13 @@ def check_postgres_health(database_url: str | None = None) -> bool:
 
         row = run_with_db_retry(_ping, attempts=2)
         return row is not None and int(row["ok"]) == 1
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Neon PostgreSQL health check failed for %s (%s): %s",
+            describe_database_target(database_url),
+            type(exc).__name__,
+            exc,
+        )
         return False
 
 
