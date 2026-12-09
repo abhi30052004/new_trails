@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shlex
 import sys
 import time
 from contextlib import suppress
+from pathlib import Path
 from types import TracebackType
 from urllib.parse import urljoin, urlparse
 
@@ -65,8 +67,29 @@ PROMO_CLOSE_SELECTORS: tuple[str, ...] = (
 )
 
 
+logger = logging.getLogger(__name__)
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+
 HOST_VALIDATION_CACHE_TTL_S = 60.0
 HOST_VALIDATION_CACHE_MAX_ENTRIES = 512
+
+
+def _configure_playwright_browsers_path() -> str | None:
+    """Resolve PLAYWRIGHT_BROWSERS_PATH dynamically without hardcoding browser revisions.
+
+    Respects an already configured PLAYWRIGHT_BROWSERS_PATH (e.g. /ms-playwright in Docker).
+    Falls back to a project-local .playwright directory when present (e.g. Native Python builds).
+    """
+    configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if configured:
+        return configured
+
+    for candidate in (BACKEND_DIR / ".playwright", BACKEND_DIR.parent / ".playwright"):
+        if candidate.is_dir():
+            resolved = str(candidate)
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = resolved
+            return resolved
+    return None
 
 
 def _build_desktop_user_agent(browser: Browser) -> str:
@@ -165,6 +188,11 @@ class BrowserSession:
                         handle_sigterm=self.handle_signals,
                         handle_sighup=self.handle_signals,
                     )
+            logger.error(
+                "Playwright Chromium executable missing (PLAYWRIGHT_BROWSERS_PATH=%r): %s",
+                os.getenv("PLAYWRIGHT_BROWSERS_PATH"),
+                exc,
+            )
             raise
 
     async def _validate_host_cached(self, req_url: str, host_key: tuple[str, int]) -> str | None:
@@ -270,13 +298,38 @@ class BrowserSession:
 
     async def reset_page(self) -> Page:
         """Replace a closed or wedged page within the same context while keeping the SSRF guard."""
-        assert self._context is not None
+        if self.browser_disconnected or self._browser is None or not self._browser.is_connected():
+            raise RuntimeError(self.crash_reason or "Browser disconnected unexpectedly.")
+
+        async def _create_context() -> BrowserContext:
+            assert self._browser is not None
+            resolved_user_agent = self.user_agent or _build_desktop_user_agent(self._browser)
+            ctx = await self._browser.new_context(
+                viewport={"width": self.viewport_width, "height": self.viewport_height},
+                user_agent=resolved_user_agent,
+                locale="en-US",
+            )
+            if self.default_timeout_ms is not None:
+                ctx.set_default_timeout(self.default_timeout_ms)
+                ctx.set_default_navigation_timeout(self.default_timeout_ms)
+            return ctx
+
+        if self._context is None:
+            self._context = await _create_context()
         if self.page is not None and not self.page.is_closed():
             with suppress(Exception):
                 await self.page.unroute_all(behavior="ignoreErrors")
             with suppress(Exception):
                 await self.page.close()
-        self.page = await self._context.new_page()
+        try:
+            self.page = await self._context.new_page()
+        except Exception:
+            if not self._browser.is_connected():
+                raise
+            with suppress(Exception):
+                await self._context.close()
+            self._context = await _create_context()
+            self.page = await self._context.new_page()
         self._attach_lifecycle_listeners(self.page)
         if not self.allow_private_urls:
             await self.page.route("**/*", self._guard_network_route)
@@ -287,32 +340,47 @@ class BrowserSession:
         self.browser_disconnected = False
         self.page_crashed = False
         self.crash_reason = None
-        self._playwright = await async_playwright().start()
-        self._browser = await self._launch_browser()
+        _configure_playwright_browsers_path()
+        try:
+            self._playwright = await async_playwright().start()
+            self._browser = await self._launch_browser()
 
-        def _on_browser_disconnected(*_args: object) -> None:
-            if not self._closing:
-                self.browser_disconnected = True
-                if not self.crash_reason:
-                    self.crash_reason = "Browser disconnected unexpectedly."
+            def _on_browser_disconnected(*_args: object) -> None:
+                if not self._closing:
+                    self.browser_disconnected = True
+                    if not self.crash_reason:
+                        self.crash_reason = "Browser disconnected unexpectedly."
 
-        with suppress(Exception):
-            self._browser.on("disconnected", _on_browser_disconnected)
+            with suppress(Exception):
+                self._browser.on("disconnected", _on_browser_disconnected)
 
-        resolved_user_agent = self.user_agent or _build_desktop_user_agent(self._browser)
-        self._context = await self._browser.new_context(
-            viewport={"width": self.viewport_width, "height": self.viewport_height},
-            user_agent=resolved_user_agent,
-            locale="en-US",
-        )
-        if self.default_timeout_ms is not None:
-            self._context.set_default_timeout(self.default_timeout_ms)
-            self._context.set_default_navigation_timeout(self.default_timeout_ms)
-        self.page = await self._context.new_page()
-        self._attach_lifecycle_listeners(self.page)
-        if not self.allow_private_urls:
-            await self.page.route("**/*", self._guard_network_route)
-        return self
+            resolved_user_agent = self.user_agent or _build_desktop_user_agent(self._browser)
+            self._context = await self._browser.new_context(
+                viewport={"width": self.viewport_width, "height": self.viewport_height},
+                user_agent=resolved_user_agent,
+                locale="en-US",
+            )
+
+            def _on_context_close(*_args: object) -> None:
+                if not self._closing:
+                    self.page_crashed = True
+                    if not self.crash_reason:
+                        self.crash_reason = "Browser context closed unexpectedly."
+
+            with suppress(Exception):
+                self._context.on("close", _on_context_close)
+
+            if self.default_timeout_ms is not None:
+                self._context.set_default_timeout(self.default_timeout_ms)
+                self._context.set_default_navigation_timeout(self.default_timeout_ms)
+            self.page = await self._context.new_page()
+            self._attach_lifecycle_listeners(self.page)
+            if not self.allow_private_urls:
+                await self.page.route("**/*", self._guard_network_route)
+            return self
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
 
     async def __aexit__(
         self,
