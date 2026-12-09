@@ -17,10 +17,11 @@ RUN python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
-    && python -c "import os; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); exe = p.chromium.executable_path; assert os.path.isfile(exe) and os.access(exe, os.X_OK), f'Invalid Chromium executable: {exe}'; b = p.chromium.launch(headless=True, args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu']); print('Verified Chromium:', b.version, exe); b.close(); p.stop()" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY app ./app
+COPY verify_playwright.py .
+RUN python verify_playwright.py
 
 EXPOSE 10000
 
