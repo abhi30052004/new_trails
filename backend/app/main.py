@@ -32,6 +32,7 @@ from .config import (
     WebsiteSummary,
     WebsitesResponse,
     get_cors_settings,
+    cors_headers_for_origin,
     get_settings,
     sanitize_domain,
     validate_http_url,
@@ -138,6 +139,21 @@ async def _handle_db_operational_error(_request: Request, exc: Exception) -> JSO
         content={"detail": "Database connection temporarily unavailable; please retry."},
     )
 
+
+@app.exception_handler(Exception)
+async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, exc)
+    headers = cors_headers_for_origin(
+        request.headers.get("origin"),
+        cors_origins,
+        cors_origin_regex,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error ({type(exc).__name__})."},
+        headers=headers,
+    )
+
 # Keep screenshot capture, site discovery, and change monitoring under one FastAPI application.
 app.include_router(
     create_monitor_router(
@@ -160,7 +176,7 @@ app.add_middleware(
     allow_origins=cors_origins,
     allow_origin_regex=cors_origin_regex,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 

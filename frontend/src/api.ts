@@ -42,10 +42,15 @@ import type {
 } from "./types";
 
 function normalizeBaseUrl(value: string | undefined): string {
-  return (value ?? "").trim().replace(/\/+$/, "");
+  return (value ?? "")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/api$/i, "");
 }
 
-const API_BASE = normalizeBaseUrl(import.meta.env.VITE_API_BASE);
+const API_BASE =
+  normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL) ||
+  normalizeBaseUrl(import.meta.env.VITE_API_BASE);
 const MONITOR_API_BASE =
   normalizeBaseUrl(import.meta.env.VITE_MONITOR_API_BASE) || API_BASE;
 const MONITOR_SCREENSHOT_BASE = normalizeBaseUrl(
@@ -77,6 +82,9 @@ export function isAbortError(err: unknown): boolean {
 
 const DEFAULT_GET_TIMEOUT_MS = 20000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 120000;
+const COLD_START_RETRY_STATUSES = new Set([502, 503, 504]);
+const MAX_GET_COLD_START_RETRIES = 2;
+const COLD_START_RETRY_DELAYS_MS = [1500, 3000];
 
 interface InflightEntry<T> {
   promise: Promise<T>;
@@ -119,7 +127,22 @@ function awaitWithCallerSignal<T>(
   });
 }
 
-async function fetchJsonWithTimeout<T>(
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchJsonOnceWithTimeout<T>(
   url: string,
   init: RequestInit | undefined,
   timeoutMs: number
@@ -160,13 +183,47 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+function isTransientColdStartError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return COLD_START_RETRY_STATUSES.has(err.status);
+  }
+  // Browser network failures (e.g. Render waking up / dropped connection) surface as TypeError
+  return err instanceof TypeError;
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const callerSignal = init?.signal ?? undefined;
+  const maxRetries = method === "GET" ? MAX_GET_COLD_START_RETRIES : 0;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetchJsonOnceWithTimeout<T>(url, init, timeoutMs);
+    } catch (err) {
+      if (isAbortError(err) || callerSignal?.aborted) {
+        throw err;
+      }
+      if (attempt >= maxRetries || !isTransientColdStartError(err)) {
+        throw err;
+      }
+      const delayMs = COLD_START_RETRY_DELAYS_MS[attempt] ?? 3000;
+      await sleepWithSignal(delayMs, callerSignal);
+    }
+  }
+}
+
 async function requestJsonWithBase<T>(
   base: string,
   path: string,
   init?: RequestInit,
   options?: ApiRequestOptions
 ): Promise<T> {
-  const url = `${base}${path}`;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const url = `${base}${normalizedPath}`;
   const method = (init?.method ?? "GET").toUpperCase();
   const signal = options?.signal ?? init?.signal ?? undefined;
   const shouldDedupe = method === "GET" && options?.dedupe !== false;

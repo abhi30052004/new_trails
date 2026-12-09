@@ -27,12 +27,12 @@ services:
         value: "2"
       - key: CHANGE_MONITOR_MAX_CONCURRENT_CHECKS
         value: "2"
-      # Set FRONTEND_URL to your production Vercel URL, e.g. https://your-app.vercel.app
+      # Set FRONTEND_URL to your production Vercel URL, e.g. https://frontend-ashen-pi-40.vercel.app
       - key: FRONTEND_URL
-        sync: false
+        value: https://frontend-ashen-pi-40.vercel.app
       # Optional comma-separated list of allowed frontend origins
       - key: CORS_ORIGINS
-        sync: false
+        value: https://frontend-ashen-pi-40.vercel.app
       # Allows Vercel preview deployments (*.vercel.app); tighten in production if desired
       - key: CORS_ORIGIN_REGEX
         value: https://.*\.vercel\.app

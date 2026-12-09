@@ -49,6 +49,7 @@ def load_env_file(env_path: Path | None = None) -> None:
 load_env_file()
 
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "https://frontend-ashen-pi-40.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:4173",
@@ -262,6 +263,24 @@ def get_cors_settings() -> tuple[list[str], str | None]:
 
     raw_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip()
     return origins, (raw_regex or None)
+
+
+def cors_headers_for_origin(
+    origin: str | None,
+    allowed_origins: list[str],
+    allowed_origin_regex: str | None,
+) -> dict[str, str]:
+    """Return CORS response headers when *origin* matches the configured policy."""
+    if not origin:
+        return {}
+    if "*" in allowed_origins:
+        return {"Access-Control-Allow-Origin": "*", "Vary": "Origin"}
+    normalized = origin.strip().rstrip("/")
+    if normalized in allowed_origins or (
+        allowed_origin_regex and re.fullmatch(allowed_origin_regex, normalized)
+    ):
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    return {}
 
 
 def _default_database_url() -> str | None:

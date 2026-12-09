@@ -23,4 +23,4 @@ COPY app ./app
 EXPOSE 10000
 
 # Single worker is required because MonitorScheduler and SQLite WAL run in-process.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
+CMD ["sh", "-c", "python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]

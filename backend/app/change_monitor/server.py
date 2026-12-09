@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-from app.config import get_cors_settings
+from app.config import cors_headers_for_origin, get_cors_settings
 from app.object_storage import (
     close_all_pools,
     describe_database_target,
@@ -130,13 +130,29 @@ def create_monitor_app(
             content={"detail": "Database connection temporarily unavailable; please retry."},
         )
 
+    @monitor_app.exception_handler(Exception)
+    async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        logging.getLogger(__name__).exception(
+            "Unhandled error on %s %s: %s", request.method, request.url.path, exc
+        )
+        headers = cors_headers_for_origin(
+            request.headers.get("origin"),
+            cors_origins,
+            cors_origin_regex,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error ({type(exc).__name__})."},
+            headers=headers,
+        )
+
     cors_origins, cors_origin_regex = get_cors_settings()
     monitor_app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
         allow_origin_regex=cors_origin_regex,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 

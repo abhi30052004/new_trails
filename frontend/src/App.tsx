@@ -502,14 +502,20 @@ export default function App() {
             <span
               className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ring-1 ${backendConnected
                 ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
-                : "bg-rose-50 text-rose-700 ring-rose-200"
+                : loadingList
+                  ? "bg-amber-50 text-amber-700 ring-amber-200"
+                  : "bg-rose-50 text-rose-700 ring-rose-200"
                 }`}
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${backendConnected ? "bg-emerald-500" : "bg-rose-500"
+                className={`h-1.5 w-1.5 rounded-full ${backendConnected
+                  ? "bg-emerald-500"
+                  : loadingList
+                    ? "animate-pulse bg-amber-500"
+                    : "bg-rose-500"
                   }`}
               />
-              {backendConnected ? "Connected" : "Offline"}
+              {backendConnected ? "Connected" : loadingList ? "Waking backend..." : "Offline"}
             </span>
             <button
               type="button"
