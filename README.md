@@ -178,6 +178,10 @@ The system follows this processing sequence:
 | Screenshot Evidence Engine | Generates before, after and difference screenshots for detected changes when evidence is required. |
 | SQLite and File Storage | Store website, page, scan and event records, plus screenshot evidence files. |
 
+### Render Deployment
+
+The Render service is defined in `render.yaml` and uses the `backend` directory as its root. Its Python build command installs the requirements and Chromium, then runs `verify_playwright.py`; deployment fails if Chromium cannot be accessed, launched headlessly, or used to capture a PNG screenshot. The build and running service use Playwright's default browser cache for the same service user. The start command runs one Uvicorn worker so the in-process monitor scheduler remains active.
+
 ---
 
 ## 4. How the System Works

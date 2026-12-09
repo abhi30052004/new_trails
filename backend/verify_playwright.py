@@ -17,6 +17,7 @@ import importlib.metadata
 import os
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 from playwright.sync_api import sync_playwright
 
@@ -44,9 +45,9 @@ def verify_playwright_deployment() -> dict[str, str | int]:
                 f"Chromium executable does not exist at {executable_path!r} "
                 f"(PLAYWRIGHT_BROWSERS_PATH={configured_path!r})"
             )
-        if not os.access(executable_path, os.X_OK):
+        if not os.access(executable_path, os.R_OK | os.X_OK):
             raise RuntimeError(
-                f"Chromium executable is not executable: {executable_path!r}"
+                f"Chromium executable is not readable and executable: {executable_path!r}"
             )
 
         browser = playwright.chromium.launch(headless=True, args=launch_args)
@@ -55,8 +56,7 @@ def verify_playwright_deployment() -> dict[str, str | int]:
             context = browser.new_context(viewport={"width": 1280, "height": 720})
             try:
                 page = context.new_page()
-                page.set_content(
-                    """
+                test_html = """
                     <!doctype html>
                     <html>
                       <head><title>Playwright Verification</title></head>
@@ -64,14 +64,19 @@ def verify_playwright_deployment() -> dict[str, str | int]:
                         <main id="status">Chromium OK</main>
                       </body>
                     </html>
-                    """,
-                    wait_until="load",
-                )
+                    """
+                test_url = "data:text/html;charset=utf-8," + quote(test_html)
+                page.goto(test_url, wait_until="load")
                 title = page.title()
                 body_text = page.locator("#status").inner_text()
-                if title != "Playwright Verification" or body_text != "Chromium OK":
+                if (
+                    not page.url.startswith("data:text/html")
+                    or title != "Playwright Verification"
+                    or body_text != "Chromium OK"
+                ):
                     raise RuntimeError(
-                        f"Unexpected rendered page content: title={title!r}, body={body_text!r}"
+                        f"Unexpected rendered test page: url={page.url!r}, "
+                        f"title={title!r}, body={body_text!r}"
                     )
                 screenshot_bytes = page.screenshot(type="png")
                 if not screenshot_bytes.startswith(b"\x89PNG") or len(screenshot_bytes) < 100:
@@ -88,6 +93,9 @@ def verify_playwright_deployment() -> dict[str, str | int]:
         "chromium_version": chromium_version,
         "browsers_path": configured_path or str(Path(executable_path).parent),
         "executable_path": executable_path,
+        "executable_exists": True,
+        "executable_accessible": True,
+        "test_url_opened": True,
         "screenshot_bytes": len(screenshot_bytes),
     }
 
@@ -105,6 +113,9 @@ def main() -> int:
         f"chromium={result['chromium_version']}",
         f"browsers_path={result['browsers_path']}",
         f"executable={result['executable_path']}",
+        f"executable_exists={result['executable_exists']}",
+        f"executable_accessible={result['executable_accessible']}",
+        f"test_url_opened={result['test_url_opened']}",
         f"screenshot_bytes={result['screenshot_bytes']}",
     )
     return 0
