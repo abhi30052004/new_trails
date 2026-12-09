@@ -12,9 +12,6 @@ import type {
   ExecutionRecord,
   ExecutionScreenshotsResponse,
   HealthResponse,
-  JourneyPresetsResponse,
-  JourneyRequestPayload,
-  JourneyResponse,
   MonitorCheckRecord,
   MonitorChecksResponse,
   MonitorDeleteResponse,
@@ -44,9 +41,16 @@ import type {
   WebsitesResponse,
 } from "./types";
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? "";
-const MONITOR_API_BASE = import.meta.env.VITE_MONITOR_API_BASE ?? API_BASE;
-const MONITOR_SCREENSHOT_BASE = import.meta.env.VITE_MONITOR_SCREENSHOT_BASE ?? "";
+function normalizeBaseUrl(value: string | undefined): string {
+  return (value ?? "").trim().replace(/\/+$/, "");
+}
+
+const API_BASE = normalizeBaseUrl(import.meta.env.VITE_API_BASE);
+const MONITOR_API_BASE =
+  normalizeBaseUrl(import.meta.env.VITE_MONITOR_API_BASE) || API_BASE;
+const MONITOR_SCREENSHOT_BASE = normalizeBaseUrl(
+  import.meta.env.VITE_MONITOR_SCREENSHOT_BASE
+);
 
 export class ApiError extends Error {
   status: number;
@@ -58,47 +62,195 @@ export class ApiError extends Error {
   }
 }
 
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  dedupe?: boolean;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+const DEFAULT_GET_TIMEOUT_MS = 20000;
+const DEFAULT_MUTATION_TIMEOUT_MS = 120000;
+
+interface InflightEntry<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  subscribers: number;
+}
+
+const inflightGetRequests = new Map<string, InflightEntry<unknown>>();
+
+function createAbortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function awaitWithCallerSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  onCallerAbort?: () => void
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onCallerAbort?.();
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      onCallerAbort?.();
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<T> {
+  const controller = new AbortController();
+  const callerSignal = init?.signal;
+  if (callerSignal?.aborted) {
+    throw createAbortError();
+  }
+  const onCallerAbort = () => controller.abort();
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timeoutId =
+    timeoutMs > 0 ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      let message = `Request failed (${response.status})`;
+      try {
+        const data = (await response.json()) as { detail?: unknown };
+        if (typeof data.detail === "string") {
+          message = data.detail;
+        } else if (Array.isArray(data.detail) && data.detail[0]?.msg) {
+          message = String(data.detail[0].msg);
+        }
+      } catch {
+        // keep default status message
+      }
+      throw new ApiError(message, response.status);
+    }
+    return (await response.json()) as T;
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+
 async function requestJsonWithBase<T>(
   base: string,
   path: string,
-  init?: RequestInit
+  init?: RequestInit,
+  options?: ApiRequestOptions
 ): Promise<T> {
-  const response = await fetch(`${base}${path}`, init);
-  if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-    try {
-      const data = (await response.json()) as { detail?: unknown };
-      if (typeof data.detail === "string") {
-        message = data.detail;
-      } else if (Array.isArray(data.detail) && data.detail[0]?.msg) {
-        message = String(data.detail[0].msg);
-      }
-    } catch {
-      // keep default status message
-    }
-    throw new ApiError(message, response.status);
+  const url = `${base}${path}`;
+  const method = (init?.method ?? "GET").toUpperCase();
+  const signal = options?.signal ?? init?.signal ?? undefined;
+  const shouldDedupe = method === "GET" && options?.dedupe !== false;
+  const timeoutMs =
+    options?.timeoutMs ??
+    (method === "GET" ? DEFAULT_GET_TIMEOUT_MS : DEFAULT_MUTATION_TIMEOUT_MS);
+
+  if (!shouldDedupe) {
+    return fetchJsonWithTimeout<T>(url, { ...init, signal }, timeoutMs);
   }
-  return (await response.json()) as T;
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const key = `GET:${url}`;
+  let entry = inflightGetRequests.get(key) as InflightEntry<T> | undefined;
+  if (!entry) {
+    const sharedController = new AbortController();
+    const sharedPromise = fetchJsonWithTimeout<T>(
+      url,
+      { ...init, signal: sharedController.signal },
+      timeoutMs
+    ).finally(() => {
+      if (inflightGetRequests.get(key) === entry) {
+        inflightGetRequests.delete(key);
+      }
+    });
+    entry = {
+      promise: sharedPromise,
+      controller: sharedController,
+      subscribers: 0,
+    };
+    inflightGetRequests.set(key, entry as InflightEntry<unknown>);
+  }
+
+  entry.subscribers += 1;
+  let released = false;
+  const releaseSubscriber = (abortIfEmpty: boolean) => {
+    if (released || !entry) return;
+    released = true;
+    entry.subscribers = Math.max(0, entry.subscribers - 1);
+    if (abortIfEmpty && entry.subscribers === 0) {
+      entry.controller.abort();
+      if (inflightGetRequests.get(key) === entry) {
+        inflightGetRequests.delete(key);
+      }
+    }
+  };
+
+  return awaitWithCallerSignal(entry.promise, signal, () => releaseSubscriber(true)).finally(
+    () => releaseSubscriber(false)
+  );
 }
 
-function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  return requestJsonWithBase<T>(API_BASE, path, init);
+function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  options?: ApiRequestOptions
+): Promise<T> {
+  return requestJsonWithBase<T>(API_BASE, path, init, options);
 }
 
-function requestMonitorJson<T>(path: string, init?: RequestInit): Promise<T> {
-  return requestJsonWithBase<T>(MONITOR_API_BASE, path, init);
+function requestMonitorJson<T>(
+  path: string,
+  init?: RequestInit,
+  options?: ApiRequestOptions
+): Promise<T> {
+  return requestJsonWithBase<T>(MONITOR_API_BASE, path, init, options);
 }
 
-export function fetchHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/api/health");
+export function fetchHealth(options?: ApiRequestOptions): Promise<HealthResponse> {
+  return requestJson<HealthResponse>("/api/health", undefined, options);
 }
 
-export function fetchWebsites(): Promise<WebsitesResponse> {
-  return requestJson<WebsitesResponse>("/api/websites");
+export function fetchWebsites(options?: ApiRequestOptions): Promise<WebsitesResponse> {
+  return requestJson<WebsitesResponse>("/api/websites", undefined, options);
 }
 
-export function fetchExecutions(limit = 50): Promise<ExecutionRecord[]> {
-  return requestJson<ExecutionRecord[]>(`/api/executions?limit=${limit}`);
+export function fetchExecutions(
+  limit = 50,
+  options?: ApiRequestOptions
+): Promise<ExecutionRecord[]> {
+  return requestJson<ExecutionRecord[]>(`/api/executions?limit=${limit}`, undefined, options);
 }
 
 export function fetchExecutionScreenshots(
@@ -122,7 +274,8 @@ export async function captureWebsiteUrl(
 }
 
 export function resolveApiUrl(path: string): string {
-  return `${API_BASE}${path}`;
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  return `${API_BASE}${path.startsWith("/") ? "" : "/"}${path}`;
 }
 
 export function clearAllExecutions(): Promise<ClearExecutionsResponse> {
@@ -138,18 +291,6 @@ export function deleteExecution(executionId: string): Promise<DeleteExecutionRes
       method: "DELETE",
     }
   );
-}
-
-export function fetchJourneyPresets(): Promise<JourneyPresetsResponse> {
-  return requestJson<JourneyPresetsResponse>("/api/journeys/presets");
-}
-
-export function runJourney(payload: JourneyRequestPayload): Promise<JourneyResponse> {
-  return requestJson<JourneyResponse>("/api/journeys/run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
 }
 
 export function createMonitorTarget(
@@ -226,12 +367,14 @@ export function resolveMonitorScreenshotUrl(version: MonitorVersionRecord): stri
   )}/screenshot`;
 }
 
-export function fetchMonitorHealth(): Promise<MonitorHealthResponse> {
-  return requestMonitorJson<MonitorHealthResponse>("/api/monitor/health");
+export function fetchMonitorHealth(
+  options?: ApiRequestOptions
+): Promise<MonitorHealthResponse> {
+  return requestMonitorJson<MonitorHealthResponse>("/api/monitor/health", undefined, options);
 }
 
-export function fetchDashboardSummary(): Promise<DashboardSummary> {
-  return requestMonitorJson<DashboardSummary>("/api/dashboard/summary");
+export function fetchDashboardSummary(options?: ApiRequestOptions): Promise<DashboardSummary> {
+  return requestMonitorJson<DashboardSummary>("/api/dashboard/summary", undefined, options);
 }
 
 export function registerSite(payload: SiteRegisterPayload): Promise<RegisteredSite> {
@@ -242,12 +385,19 @@ export function registerSite(payload: SiteRegisterPayload): Promise<RegisteredSi
   });
 }
 
-export function fetchSites(): Promise<SiteListResponse> {
-  return requestMonitorJson<SiteListResponse>("/api/sites");
+export function fetchSites(options?: ApiRequestOptions): Promise<SiteListResponse> {
+  return requestMonitorJson<SiteListResponse>("/api/sites", undefined, options);
 }
 
-export function fetchSite(siteId: string): Promise<RegisteredSite> {
-  return requestMonitorJson<RegisteredSite>(`/api/sites/${encodeURIComponent(siteId)}`);
+export function fetchSite(
+  siteId: string,
+  options?: ApiRequestOptions
+): Promise<RegisteredSite> {
+  return requestMonitorJson<RegisteredSite>(
+    `/api/sites/${encodeURIComponent(siteId)}`,
+    undefined,
+    options
+  );
 }
 
 export function updateSiteConfig(
@@ -290,15 +440,18 @@ export function fetchSiteDiscoveryStatus(siteId: string): Promise<SiteDiscoveryS
   );
 }
 
-export function fetchPagesOverview(params?: {
-  site_id?: string;
-  discovery_status?: PageDiscoveryStatus;
-  page_category?: PageCategory;
-  monitoring_status?: PageMonitoringStatus;
-  search?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<PagesOverviewResponse> {
+export function fetchPagesOverview(
+  params?: {
+    site_id?: string;
+    discovery_status?: PageDiscoveryStatus;
+    page_category?: PageCategory;
+    monitoring_status?: PageMonitoringStatus;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  },
+  options?: ApiRequestOptions
+): Promise<PagesOverviewResponse> {
   const qs = new URLSearchParams();
   if (params?.site_id) qs.set("site_id", params.site_id);
   if (params?.discovery_status) qs.set("discovery_status", params.discovery_status);
@@ -308,21 +461,33 @@ export function fetchPagesOverview(params?: {
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
   if (params?.offset !== undefined) qs.set("offset", String(params.offset));
   const query = qs.toString();
-  return requestMonitorJson<PagesOverviewResponse>(`/api/pages${query ? `?${query}` : ""}`);
+  return requestMonitorJson<PagesOverviewResponse>(
+    `/api/pages${query ? `?${query}` : ""}`,
+    undefined,
+    options
+  );
 }
 
-export function fetchLatestPageSnapshot(pageId: string): Promise<PageSnapshotRecord> {
+export function fetchLatestPageSnapshot(
+  pageId: string,
+  options?: ApiRequestOptions
+): Promise<PageSnapshotRecord> {
   return requestMonitorJson<PageSnapshotRecord>(
-    `/api/pages/${encodeURIComponent(pageId)}/snapshot`
+    `/api/pages/${encodeURIComponent(pageId)}/snapshot`,
+    undefined,
+    options
   );
 }
 
 export function fetchPageSnapshots(
   pageId: string,
-  limit = 50
+  limit = 50,
+  options?: ApiRequestOptions
 ): Promise<PageSnapshotsHistoryResponse> {
   return requestMonitorJson<PageSnapshotsHistoryResponse>(
-    `/api/pages/${encodeURIComponent(pageId)}/snapshots?limit=${limit}`
+    `/api/pages/${encodeURIComponent(pageId)}/snapshots?limit=${limit}`,
+    undefined,
+    options
   );
 }
 
@@ -395,9 +560,14 @@ export function updateEventStatus(
   );
 }
 
-export function fetchEventEvidence(eventId: string): Promise<ChangeEvidenceRecord> {
+export function fetchEventEvidence(
+  eventId: string,
+  options?: ApiRequestOptions
+): Promise<ChangeEvidenceRecord> {
   return requestMonitorJson<ChangeEvidenceRecord>(
-    `/api/events/${encodeURIComponent(eventId)}/evidence`
+    `/api/events/${encodeURIComponent(eventId)}/evidence`,
+    undefined,
+    options
   );
 }
 
@@ -457,10 +627,13 @@ export function resolveSnapshotScreenshotUrl(snapshotId: string, download = fals
 }
 
 export function fetchEventComparison(
-  eventId: string
+  eventId: string,
+  options?: ApiRequestOptions
 ): Promise<import("./types").EventComparisonResponse> {
   return requestMonitorJson<import("./types").EventComparisonResponse>(
-    `/api/events/${encodeURIComponent(eventId)}/comparison`
+    `/api/events/${encodeURIComponent(eventId)}/comparison`,
+    undefined,
+    options
   );
 }
 
@@ -490,27 +663,41 @@ export function restorePageBaseline(
 
 export function fetchScans(
   limit = 50,
-  siteId?: string
+  siteId?: string,
+  options?: ApiRequestOptions
 ): Promise<import("./types").ScanListResponse> {
   const qs = new URLSearchParams();
   qs.set("limit", String(limit));
   if (siteId) qs.set("site_id", siteId);
-  return requestMonitorJson<import("./types").ScanListResponse>(`/api/scans?${qs.toString()}`);
+  return requestMonitorJson<import("./types").ScanListResponse>(
+    `/api/scans?${qs.toString()}`,
+    undefined,
+    options
+  );
 }
 
-export function fetchScanQueue(params?: {
-  site_id?: string;
-  scan_id?: string;
-  status?: QueueJobStatus;
-  limit?: number;
-}): Promise<ScanQueueSummaryResponse> {
+export function fetchScanQueue(
+  params?: {
+    site_id?: string;
+    scan_id?: string;
+    status?: QueueJobStatus;
+    limit?: number;
+    offset?: number;
+  },
+  options?: ApiRequestOptions
+): Promise<ScanQueueSummaryResponse> {
   const qs = new URLSearchParams();
   if (params?.site_id) qs.set("site_id", params.site_id);
   if (params?.scan_id) qs.set("scan_id", params.scan_id);
   if (params?.status) qs.set("status", params.status);
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
   const query = qs.toString();
-  return requestMonitorJson<ScanQueueSummaryResponse>(`/api/queue${query ? `?${query}` : ""}`);
+  return requestMonitorJson<ScanQueueSummaryResponse>(
+    `/api/queue${query ? `?${query}` : ""}`,
+    undefined,
+    options
+  );
 }
 
 export function startScan(
@@ -524,10 +711,13 @@ export function startScan(
 }
 
 export function fetchScanDetail(
-  scanId: string
+  scanId: string,
+  options?: ApiRequestOptions
 ): Promise<import("./types").ScanDetailResponse> {
   return requestMonitorJson<import("./types").ScanDetailResponse>(
-    `/api/scans/${encodeURIComponent(scanId)}`
+    `/api/scans/${encodeURIComponent(scanId)}`,
+    undefined,
+    options
   );
 }
 

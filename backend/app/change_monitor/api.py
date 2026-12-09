@@ -6,15 +6,16 @@ import asyncio
 import difflib
 import logging
 import re
-import shutil
-from contextlib import closing, suppress
+from contextlib import suppress
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, status
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.config import normalize_http_url, validate_http_url
+from app.object_storage import normalize_object_key
 
 from .analyzer import (
     compare_api_snapshots,
@@ -351,12 +352,8 @@ class _MonitorRuntime:
         self._discovery_tasks_by_site: dict[str, asyncio.Task[Any]] = {}
 
     def get_semaphore(self) -> asyncio.Semaphore:
-        """Return a check-concurrency semaphore bound to the active event loop."""
-        loop = asyncio.get_running_loop()
-        if self._semaphore is None or self._semaphore_loop is not loop:
-            self._semaphore = asyncio.Semaphore(self.settings.max_concurrent_checks)
-            self._semaphore_loop = loop
-        return self._semaphore
+        """Return the shared check-concurrency semaphore bound to the active event loop."""
+        return self.service.get_check_semaphore()
 
 
 _default_runtime = _MonitorRuntime()
@@ -402,30 +399,8 @@ def _validate_safe_id(value: str, label: str) -> str:
 
 
 def _delete_target_from_storage(storage: MonitorStorage, target_id: str) -> bool:
-    """Delete a target row (cascading versions/checks) and its artifact directory."""
-    storage.init_db()
-    with closing(storage._connect()) as conn, conn:
-        cur = conn.execute(
-            "DELETE FROM monitor_targets WHERE target_id = ?",
-            (target_id,),
-        )
-        deleted = cur.rowcount > 0
-
-    if not deleted:
-        return False
-
-    targets_root = (storage.settings.storage_dir / "targets").resolve()
-    target_dir = (targets_root / target_id).resolve()
-    if (
-        target_dir != targets_root
-        and target_dir.is_relative_to(targets_root)
-        and target_dir.is_dir()
-    ):
-        try:
-            shutil.rmtree(target_dir)
-        except OSError:
-            logger.exception("Failed to delete artifact directory for target %s", target_id)
-    return True
+    """Delete a target row (cascading versions/checks) and its Neon stored objects."""
+    return storage.delete_target(target_id)
 
 
 def _get_version_by_id(
@@ -433,30 +408,7 @@ def _get_version_by_id(
     version_id: str,
 ) -> tuple[MonitorVersionRecord | None, list[SemanticChange]]:
     """Fetch a stored version by version_id and any linked semantic changes from monitor_checks."""
-    storage.init_db()
-    with closing(storage._connect()) as conn:
-        row = conn.execute(
-            "SELECT * FROM monitor_versions WHERE version_id = ?",
-            (version_id,),
-        ).fetchone()
-        if row is None:
-            return None, []
-        version = storage._row_to_version(row)
-        check_row = conn.execute(
-            """
-            SELECT * FROM monitor_checks
-            WHERE target_id = ? AND new_version_number = ?
-            ORDER BY checked_at DESC
-            LIMIT 1
-            """,
-            (version.target_id, version.version_number),
-        ).fetchone()
-        semantic_changes = (
-            storage._row_to_check(check_row).semantic_changes
-            if check_row is not None
-            else []
-        )
-    return version, semantic_changes
+    return storage.get_version_with_changes(version_id)
 
 
 def create_monitor_router(
@@ -478,7 +430,7 @@ def create_monitor_router(
         response_model=MonitorTarget,
         status_code=status.HTTP_201_CREATED,
     )
-    async def create_monitor_target(payload: MonitorTargetConfig) -> MonitorTarget:
+    def create_monitor_target(payload: MonitorTargetConfig) -> MonitorTarget:
         """Create or update a monitored website target with SSRF-safe URL validation."""
         if payload.target_id is not None:
             _validate_safe_id(payload.target_id, "target_id")
@@ -491,7 +443,7 @@ def create_monitor_router(
             ) from exc
 
     @api_router.get("/api/monitor/targets", response_model=MonitorTargetListResponse)
-    async def list_monitor_targets(
+    def list_monitor_targets(
         enabled_only: bool = Query(default=False),
     ) -> MonitorTargetListResponse:
         """List registered website monitoring targets."""
@@ -499,7 +451,7 @@ def create_monitor_router(
         return MonitorTargetListResponse(total=len(targets), targets=targets)
 
     @api_router.get("/api/monitor/targets/{target_id}", response_model=MonitorTarget)
-    async def get_monitor_target(target_id: str) -> MonitorTarget:
+    def get_monitor_target(target_id: str) -> MonitorTarget:
         """Fetch details for a single monitoring target."""
         _validate_safe_id(target_id, "target_id")
         target = runtime.storage.get_target(target_id)
@@ -514,7 +466,7 @@ def create_monitor_router(
         "/api/monitor/targets/{target_id}",
         response_model=MonitorDeleteResponse,
     )
-    async def delete_monitor_target(target_id: str) -> MonitorDeleteResponse:
+    def delete_monitor_target(target_id: str) -> MonitorDeleteResponse:
         """Delete a monitoring target, its check/version records, and stored artifacts."""
         _validate_safe_id(target_id, "target_id")
         if not _delete_target_from_storage(runtime.storage, target_id):
@@ -531,7 +483,7 @@ def create_monitor_router(
     async def run_manual_monitor_check(target_id: str) -> MonitorCheckRecord:
         """Execute an on-demand monitoring check for the specified target."""
         _validate_safe_id(target_id, "target_id")
-        if runtime.storage.get_target(target_id) is None:
+        if (await asyncio.to_thread(runtime.storage.get_target, target_id)) is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Monitor target '{target_id}' not found.",
@@ -549,7 +501,7 @@ def create_monitor_router(
         "/api/monitor/targets/{target_id}/checks",
         response_model=MonitorChecksResponse,
     )
-    async def list_monitor_checks(
+    def list_monitor_checks(
         target_id: str,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> MonitorChecksResponse:
@@ -567,7 +519,7 @@ def create_monitor_router(
         "/api/monitor/targets/{target_id}/versions",
         response_model=MonitorVersionsResponse,
     )
-    async def list_monitor_versions(
+    def list_monitor_versions(
         target_id: str,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> MonitorVersionsResponse:
@@ -589,7 +541,7 @@ def create_monitor_router(
         "/api/monitor/versions/{version_id}",
         response_model=MonitorVersionDetailResponse,
     )
-    async def get_monitor_version_detail(version_id: str) -> MonitorVersionDetailResponse:
+    def get_monitor_version_detail(version_id: str) -> MonitorVersionDetailResponse:
         """Retrieve a specific website version along with its detected changes."""
         _validate_safe_id(version_id, "version_id")
         version, semantic_changes = _get_version_by_id(runtime.storage, version_id)
@@ -663,7 +615,7 @@ def create_site_router(
         response_model=RegisteredSite,
         status_code=status.HTTP_201_CREATED,
     )
-    async def register_site_endpoint(payload: SiteRegisterRequest) -> RegisteredSite:
+    def register_site_endpoint(payload: SiteRegisterRequest) -> RegisteredSite:
         """Register a website URL for automatic internal page discovery."""
         try:
             return runtime.storage.register_site(payload)
@@ -682,7 +634,7 @@ def create_site_router(
         "/api/sites",
         response_model=SiteListResponse,
     )
-    async def list_sites_endpoint() -> SiteListResponse:
+    def list_sites_endpoint() -> SiteListResponse:
         """List registered websites."""
         sites = runtime.storage.list_sites()
         return SiteListResponse(total=len(sites), sites=sites)
@@ -691,7 +643,7 @@ def create_site_router(
         "/api/sites/{site_id}",
         response_model=RegisteredSite,
     )
-    async def get_site_endpoint(site_id: str) -> RegisteredSite:
+    def get_site_endpoint(site_id: str) -> RegisteredSite:
         """Retrieve details for a registered website."""
         _validate_safe_id(site_id, "site_id")
         site = runtime.storage.get_site(site_id)
@@ -706,7 +658,7 @@ def create_site_router(
         "/api/sites/{site_id}",
         response_model=RegisteredSite,
     )
-    async def update_site_config_endpoint(
+    def update_site_config_endpoint(
         site_id: str,
         payload: SiteConfigUpdateRequest,
     ) -> RegisteredSite:
@@ -736,7 +688,7 @@ def create_site_router(
     ) -> SiteDiscoveryStatus:
         """Start automatic Sitemap + Playwright discovery of internal pages for a registered website."""
         _validate_safe_id(site_id, "site_id")
-        site = runtime.storage.get_site(site_id)
+        site = await asyncio.to_thread(runtime.storage.get_site, site_id)
         if site is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -750,7 +702,8 @@ def create_site_router(
 
         req = payload or SiteDiscoveryRequest()
         if req.background:
-            runtime.storage.update_site_discovery_state(
+            await asyncio.to_thread(
+                runtime.storage.update_site_discovery_state,
                 site_id,
                 status="discovering",
                 sitemap_url=req.sitemap_url,
@@ -785,11 +738,11 @@ def create_site_router(
                     else None
                 )
             )
-            status_obj = runtime.storage.get_site_discovery_status(site_id)
+            status_obj = await asyncio.to_thread(runtime.storage.get_site_discovery_status, site_id)
             assert status_obj is not None
             return status_obj
 
-        async with runtime.get_semaphore():
+        async with runtime.service.get_discovery_semaphore():
             return await runtime.service.discover_site(
                 site_id,
                 sitemap_url=req.sitemap_url,
@@ -805,7 +758,7 @@ def create_site_router(
         "/api/sites/{site_id}/pages",
         response_model=DiscoveredPagesResponse,
     )
-    async def list_discovered_pages_endpoint(site_id: str) -> DiscoveredPagesResponse:
+    def list_discovered_pages_endpoint(site_id: str) -> DiscoveredPagesResponse:
         """List discovered internal pages for a registered website."""
         _validate_safe_id(site_id, "site_id")
         if runtime.storage.get_site(site_id) is None:
@@ -820,7 +773,7 @@ def create_site_router(
         "/api/sites/{site_id}/discovery",
         response_model=SiteDiscoveryStatus,
     )
-    async def get_site_discovery_status_endpoint(site_id: str) -> SiteDiscoveryStatus:
+    def get_site_discovery_status_endpoint(site_id: str) -> SiteDiscoveryStatus:
         """Return discovery progress and counts for a registered website."""
         _validate_safe_id(site_id, "site_id")
         status_obj = runtime.storage.get_site_discovery_status(site_id)
@@ -860,7 +813,7 @@ def create_site_router(
         response_model=PageSnapshotRecord,
         tags=["dom-snapshots"],
     )
-    async def get_latest_page_snapshot_endpoint(page_id: str) -> PageSnapshotRecord:
+    def get_latest_page_snapshot_endpoint(page_id: str) -> PageSnapshotRecord:
         """Retrieve the latest Phase 3 DOM snapshot for a page."""
         return _resolve_latest_or_by_id(page_id)
 
@@ -869,7 +822,7 @@ def create_site_router(
         response_model=PageSnapshotsHistoryResponse,
         tags=["dom-snapshots"],
     )
-    async def list_page_snapshots_endpoint(
+    def list_page_snapshots_endpoint(
         page_id: str,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> PageSnapshotsHistoryResponse:
@@ -892,7 +845,7 @@ def create_site_router(
         response_model=PageComponentsResponse,
         tags=["dom-snapshots"],
     )
-    async def get_page_components_endpoint(
+    def get_page_components_endpoint(
         page_id: str,
         snapshot_id: str | None = Query(default=None),
     ) -> PageComponentsResponse:
@@ -913,7 +866,7 @@ def create_site_router(
         response_model=PageHashesResponse,
         tags=["dom-snapshots"],
     )
-    async def get_page_hashes_endpoint(
+    def get_page_hashes_endpoint(
         page_id: str,
         snapshot_id: str | None = Query(default=None),
     ) -> PageHashesResponse:
@@ -936,7 +889,7 @@ def create_site_router(
         response_model=ChangeEventListResponse,
         tags=["change-events"],
     )
-    async def list_change_events_endpoint(
+    def list_change_events_endpoint(
         site_id: str | None = Query(default=None),
         page_id: str | None = Query(default=None),
         severity: EventSeverity | None = Query(default=None),
@@ -964,7 +917,7 @@ def create_site_router(
         response_model=ChangeEventRecord,
         tags=["change-events"],
     )
-    async def get_change_event_endpoint(event_id: str) -> ChangeEventRecord:
+    def get_change_event_endpoint(event_id: str) -> ChangeEventRecord:
         """Retrieve details for a single change event."""
         _validate_safe_id(event_id, "event_id")
         event = runtime.storage.get_change_event(event_id)
@@ -980,7 +933,7 @@ def create_site_router(
         response_model=ChangeEventListResponse,
         tags=["change-events"],
     )
-    async def list_page_events_endpoint(
+    def list_page_events_endpoint(
         page_id: str,
         severity: EventSeverity | None = Query(default=None),
         event_status: EventStatus | None = Query(default=None, alias="status"),
@@ -1008,7 +961,7 @@ def create_site_router(
         response_model=ChangeEventRecord,
         tags=["change-events"],
     )
-    async def update_change_event_status_endpoint(
+    def update_change_event_status_endpoint(
         event_id: str,
         payload: EventStatusUpdateRequest,
     ) -> ChangeEventRecord:
@@ -1037,7 +990,7 @@ def create_site_router(
             )
         return evidence
 
-    def _serve_evidence_png(event_id: str, kind: str, download: bool) -> FileResponse:
+    def _serve_evidence_png(event_id: str, kind: str, download: bool) -> Response:
         evidence = _get_event_evidence_or_404(event_id)
         path_map = {
             "before": evidence.before_screenshot_path,
@@ -1051,18 +1004,26 @@ def create_site_router(
                 detail=f"{kind.title()} screenshot is unavailable for event '{event_id}'.",
             )
 
-        storage_root = runtime.storage.settings.storage_dir.resolve()
-        targets_root = (storage_root / "targets").resolve()
-        resolved = runtime.storage.resolve_artifact_path(stored_path).resolve()
+        try:
+            key = normalize_object_key(stored_path)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{kind.title()} screenshot file not found for event '{event_id}'.",
+            ) from exc
+
         allowed_names = {f"{kind}.png"}
         if kind in {"before", "after"}:
             allowed_names.add("screenshot.png")
-        if (
-            resolved == targets_root
-            or not resolved.is_relative_to(targets_root)
-            or resolved.name not in allowed_names
-            or not resolved.is_file()
-        ):
+        key_name = PurePosixPath(key).name
+        if not key.startswith("targets/") or key_name not in allowed_names:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{kind.title()} screenshot file not found for event '{event_id}'.",
+            )
+
+        png_bytes = runtime.storage.load_artifact_bytes(key)
+        if not png_bytes:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"{kind.title()} screenshot file not found for event '{event_id}'.",
@@ -1073,14 +1034,14 @@ def create_site_router(
             if download
             else None
         )
-        return FileResponse(resolved, media_type="image/png", headers=headers)
+        return Response(content=png_bytes, media_type="image/png", headers=headers)
 
     @site_router.get(
         "/api/events/{event_id}/evidence",
         response_model=ChangeEvidenceRecord,
         tags=["change-evidence"],
     )
-    async def get_event_evidence_endpoint(event_id: str) -> ChangeEvidenceRecord:
+    def get_event_evidence_endpoint(event_id: str) -> ChangeEvidenceRecord:
         """Retrieve screenshot evidence metadata for a change event."""
         return _get_event_evidence_or_404(event_id)
 
@@ -1088,10 +1049,10 @@ def create_site_router(
         "/api/events/{event_id}/evidence/before",
         tags=["change-evidence"],
     )
-    async def get_event_before_screenshot_endpoint(
+    def get_event_before_screenshot_endpoint(
         event_id: str,
         download: bool = Query(default=False),
-    ) -> FileResponse:
+    ) -> Response:
         """Serve the before-change screenshot PNG for an event."""
         return _serve_evidence_png(event_id, "before", download)
 
@@ -1099,10 +1060,10 @@ def create_site_router(
         "/api/events/{event_id}/evidence/after",
         tags=["change-evidence"],
     )
-    async def get_event_after_screenshot_endpoint(
+    def get_event_after_screenshot_endpoint(
         event_id: str,
         download: bool = Query(default=False),
-    ) -> FileResponse:
+    ) -> Response:
         """Serve the after-change screenshot PNG for an event."""
         return _serve_evidence_png(event_id, "after", download)
 
@@ -1110,10 +1071,10 @@ def create_site_router(
         "/api/events/{event_id}/evidence/diff",
         tags=["change-evidence"],
     )
-    async def get_event_diff_screenshot_endpoint(
+    def get_event_diff_screenshot_endpoint(
         event_id: str,
         download: bool = Query(default=False),
-    ) -> FileResponse:
+    ) -> Response:
         """Serve the visual difference screenshot PNG for an event."""
         return _serve_evidence_png(event_id, "diff", download)
 
@@ -1122,7 +1083,7 @@ def create_site_router(
         response_model=DashboardSummary,
         tags=["dashboard"],
     )
-    async def get_dashboard_summary_endpoint() -> DashboardSummary:
+    def get_dashboard_summary_endpoint() -> DashboardSummary:
         """Return aggregated counts and recent monitoring/event activity."""
         return runtime.storage.get_dashboard_summary()
 
@@ -1131,7 +1092,7 @@ def create_site_router(
         response_model=PagesOverviewResponse,
         tags=["site-discovery"],
     )
-    async def list_pages_overview_endpoint(
+    def list_pages_overview_endpoint(
         site_id: str | None = Query(default=None),
         discovery_status: PageDiscoveryStatus | None = Query(default=None),
         page_category: PageCategory | None = Query(default=None),
@@ -1333,37 +1294,41 @@ def create_site_router(
     async def capture_page_snapshot_endpoint(page_id: str) -> ManualSnapshotCaptureResponse:
         """Capture a snapshot for a discovered page using the Playwright monitoring pipeline."""
         _validate_safe_id(page_id, "page_id")
-        page = runtime.storage.get_discovered_page(page_id)
-        if page is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Discovered page '{page_id}' not found.",
-            )
-        site = runtime.storage.get_site(page.site_id)
-        if site is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Parent site '{page.site_id}' not found.",
-            )
 
-        target_id = page.monitor_target_id
-        target = runtime.storage.get_target(target_id) if target_id else None
-        if target is None:
-            existing_target = runtime.storage.get_target_by_url(page.url)
-            if existing_target is not None:
-                target = existing_target
-            else:
-                target = runtime.service.register_target(
-                    MonitorTargetConfig(
-                        url=page.url,
-                        name=page.title or page.url,
-                        interval_preset="custom",
-                        custom_interval_seconds=site.monitor_interval_seconds,
-                        allow_private_urls=site.allow_private_urls,
-                        enabled=True,
-                    )
+        def _prepare_target() -> tuple[DiscoveredPageRecord, MonitorTarget]:
+            page_obj = runtime.storage.get_discovered_page(page_id)
+            if page_obj is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Discovered page '{page_id}' not found.",
                 )
-            runtime.storage.link_page_target(page_id, target.target_id)
+            site_obj = runtime.storage.get_site(page_obj.site_id)
+            if site_obj is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Parent site '{page_obj.site_id}' not found.",
+                )
+            tid = page_obj.monitor_target_id
+            tgt = runtime.storage.get_target(tid) if tid else None
+            if tgt is None:
+                existing_target = runtime.storage.get_target_by_url(page_obj.url)
+                if existing_target is not None:
+                    tgt = existing_target
+                else:
+                    tgt = runtime.service.register_target(
+                        MonitorTargetConfig(
+                            url=page_obj.url,
+                            name=page_obj.title or page_obj.url,
+                            interval_preset="custom",
+                            custom_interval_seconds=site_obj.monitor_interval_seconds,
+                            allow_private_urls=site_obj.allow_private_urls,
+                            enabled=True,
+                        )
+                    )
+                runtime.storage.link_page_target(page_id, tgt.target_id)
+            return page_obj, tgt
+
+        page, target = await asyncio.to_thread(_prepare_target)
 
         async with runtime.get_semaphore():
             try:
@@ -1374,14 +1339,18 @@ def create_site_router(
                     detail=str(exc),
                 ) from exc
 
-        latest_snap = runtime.storage.get_latest_page_snapshot(page_id)
-        matched_event_id: str | None = None
-        if latest_snap is not None and check_record.status == "changed":
-            recent_events = runtime.storage.list_change_events(page_id=page_id, limit=5, offset=0)
-            for ev in recent_events:
-                if ev.current_snapshot_id == latest_snap.snapshot_id:
-                    matched_event_id = ev.event_id
-                    break
+        def _load_after_check() -> tuple[PageSnapshotRecord | None, str | None]:
+            snap = runtime.storage.get_latest_page_snapshot(page_id)
+            ev_id: str | None = None
+            if snap is not None and check_record.status == "changed":
+                recent_events = runtime.storage.list_change_events(page_id=page_id, limit=5, offset=0)
+                for ev in recent_events:
+                    if ev.current_snapshot_id == snap.snapshot_id:
+                        ev_id = ev.event_id
+                        break
+            return snap, ev_id
+
+        latest_snap, matched_event_id = await asyncio.to_thread(_load_after_check)
 
         return ManualSnapshotCaptureResponse(
             capture_status=check_record.status,
@@ -1405,10 +1374,10 @@ def create_site_router(
         "/api/snapshots/{snapshot_id}/screenshot",
         tags=["dom-snapshots"],
     )
-    async def get_snapshot_screenshot_endpoint(
+    def get_snapshot_screenshot_endpoint(
         snapshot_id: str,
         download: bool = Query(default=False),
-    ) -> FileResponse:
+    ) -> Response:
         """Serve the stored PNG screenshot associated with a Phase 3 page snapshot."""
         _validate_safe_id(snapshot_id, "snapshot_id")
         snap = runtime.storage.get_page_snapshot_by_id(snapshot_id)
@@ -1417,15 +1386,21 @@ def create_site_router(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Screenshot not available for snapshot '{snapshot_id}'.",
             )
-        storage_root = runtime.storage.settings.storage_dir.resolve()
-        targets_root = (storage_root / "targets").resolve()
-        resolved = runtime.storage.resolve_artifact_path(snap.screenshot_path).resolve()
-        if (
-            resolved == targets_root
-            or not resolved.is_relative_to(targets_root)
-            or resolved.suffix.lower() != ".png"
-            or not resolved.is_file()
-        ):
+        try:
+            key = normalize_object_key(snap.screenshot_path)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Screenshot file missing for snapshot '{snapshot_id}'.",
+            ) from exc
+
+        if not key.startswith("targets/") or PurePosixPath(key).suffix.lower() != ".png":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Screenshot file missing for snapshot '{snapshot_id}'.",
+            )
+        png_bytes = runtime.storage.load_artifact_bytes(key)
+        if not png_bytes:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Screenshot file missing for snapshot '{snapshot_id}'.",
@@ -1435,7 +1410,7 @@ def create_site_router(
             if download
             else None
         )
-        return FileResponse(resolved, media_type="image/png", headers=headers)
+        return Response(content=png_bytes, media_type="image/png", headers=headers)
 
     def _build_snapshot_comparison_dict(
         prev_snap: PageSnapshotRecord,
@@ -1518,7 +1493,7 @@ def create_site_router(
         response_model=SnapshotComparisonResponse,
         tags=["dom-snapshots"],
     )
-    async def compare_page_snapshots_endpoint(
+    def compare_page_snapshots_endpoint(
         page_id: str,
         from_snapshot_id: str = Query(...),
         to_snapshot_id: str = Query(...),
@@ -1555,7 +1530,7 @@ def create_site_router(
         response_model=BaselineRestoreResponse,
         tags=["dom-snapshots"],
     )
-    async def restore_page_baseline_endpoint(
+    def restore_page_baseline_endpoint(
         page_id: str,
         snapshot_id: str,
     ) -> BaselineRestoreResponse:
@@ -1583,7 +1558,7 @@ def create_site_router(
         response_model=ScanListResponse,
         tags=["scans"],
     )
-    async def list_scans_endpoint(
+    def list_scans_endpoint(
         site_id: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> ScanListResponse:
@@ -1598,13 +1573,14 @@ def create_site_router(
         response_model=ScanQueueSummaryResponse,
         tags=["scans"],
     )
-    async def list_scan_queue_endpoint(
+    def list_scan_queue_endpoint(
         site_id: str | None = Query(default=None),
         scan_id: str | None = Query(default=None),
         job_status: QueueJobStatus | None = Query(default=None, alias="status"),
-        limit: int = Query(default=100, ge=1, le=200),
+        limit: int = Query(default=100, ge=0, le=200),
+        offset: int = Query(default=0, ge=0),
     ) -> ScanQueueSummaryResponse:
-        """Return SQLite Scan Queue Manager counts and jobs (pending/running/completed/failed/retrying)."""
+        """Return Neon PostgreSQL Scan Queue counts and jobs (pending/running/completed/failed/retrying)."""
         if site_id is not None:
             _validate_safe_id(site_id, "site_id")
         if scan_id is not None:
@@ -1614,6 +1590,7 @@ def create_site_router(
             scan_id=scan_id,
             status=job_status,
             limit=limit,
+            offset=offset,
         )
 
     @site_router.post(
@@ -1625,7 +1602,8 @@ def create_site_router(
     async def start_scan_endpoint(payload: ScanStartRequest) -> ScanRunRecord:
         """Start a scan-based website crawl + change comparison workflow."""
         try:
-            validated = validate_http_url(
+            validated = await asyncio.to_thread(
+                validate_http_url,
                 payload.url,
                 allow_private=runtime.settings.allow_private_urls,
             )
@@ -1636,18 +1614,18 @@ def create_site_router(
                 detail=str(exc),
             ) from exc
 
-        existing_site = runtime.storage.get_site_by_base_url(norm_url)
-        if existing_site is not None and any(
-            v is not None
-            for v in (
-                payload.crawl_depth,
-                payload.sitemap_url,
-                payload.monitoring_scope,
-                payload.discover_api_endpoints,
-                payload.monitor_interval_seconds,
-            )
-        ):
-            try:
+        def _create_scan_sync() -> ScanRunRecord:
+            existing_site = runtime.storage.get_site_by_base_url(norm_url)
+            if existing_site is not None and any(
+                v is not None
+                for v in (
+                    payload.crawl_depth,
+                    payload.sitemap_url,
+                    payload.monitoring_scope,
+                    payload.discover_api_endpoints,
+                    payload.monitor_interval_seconds,
+                )
+            ):
                 existing_site = runtime.storage.update_site_config(
                     existing_site.site_id,
                     SiteConfigUpdateRequest(
@@ -1659,13 +1637,7 @@ def create_site_router(
                         discover_api_endpoints=payload.discover_api_endpoints,
                     ),
                 )
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=str(exc),
-                ) from exc
-        elif existing_site is None:
-            try:
+            elif existing_site is None:
                 existing_site = runtime.storage.register_site(
                     SiteRegisterRequest(
                         url=norm_url,
@@ -1682,36 +1654,40 @@ def create_site_router(
                         allow_private_urls=runtime.settings.allow_private_urls,
                     )
                 )
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=str(exc),
-                ) from exc
 
-        site_id = existing_site.site_id if existing_site else None
-        prev_scan = runtime.storage.get_latest_successful_scan(site_id=site_id, url=norm_url)
-        has_prior_snapshots = runtime.storage.site_has_snapshots(site_id=site_id, url=norm_url)
-        is_initial = prev_scan is None and not has_prior_snapshots
-        baseline_desc = (
-            "Initial baseline created" if is_initial else "Previous successful capture"
-        )
-        scan = runtime.storage.create_scan_run(
-            url=norm_url,
-            max_pages=payload.max_pages,
-            compare_against="initial" if is_initial else "previous_scan",
-            include_summary=payload.include_summary,
-            include_screenshots=payload.include_screenshots,
-            site_id=site_id,
-            is_baseline=is_initial,
-            previous_scan_id=prev_scan.scan_id if prev_scan else None,
-            previous_scan_number=prev_scan.scan_number if prev_scan else None,
-            baseline_scan_id=(
-                (prev_scan.baseline_scan_id or prev_scan.scan_id)
-                if prev_scan is not None
-                else None
-            ),
-            baseline_description=baseline_desc,
-        )
+            site_id = existing_site.site_id if existing_site else None
+            prev_scan = runtime.storage.get_latest_successful_scan(site_id=site_id, url=norm_url)
+            has_prior_snapshots = runtime.storage.site_has_snapshots(site_id=site_id, url=norm_url)
+            is_initial = prev_scan is None and not has_prior_snapshots
+            baseline_desc = (
+                "Initial baseline created" if is_initial else "Previous successful capture"
+            )
+            return runtime.storage.create_scan_run(
+                url=norm_url,
+                max_pages=payload.max_pages,
+                compare_against="initial" if is_initial else "previous_scan",
+                include_summary=payload.include_summary,
+                include_screenshots=payload.include_screenshots,
+                site_id=site_id,
+                is_baseline=is_initial,
+                previous_scan_id=prev_scan.scan_id if prev_scan else None,
+                previous_scan_number=prev_scan.scan_number if prev_scan else None,
+                baseline_scan_id=(
+                    (prev_scan.baseline_scan_id or prev_scan.scan_id)
+                    if prev_scan is not None
+                    else None
+                ),
+                baseline_description=baseline_desc,
+            )
+
+        try:
+            scan = await asyncio.to_thread(_create_scan_sync)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
         task = asyncio.create_task(runtime.service.run_site_scan(scan.scan_id))
         runtime._discovery_tasks.add(task)
         task.add_done_callback(runtime._discovery_tasks.discard)
@@ -1722,7 +1698,7 @@ def create_site_router(
         response_model=ScanDetailResponse,
         tags=["scans"],
     )
-    async def get_scan_detail_endpoint(scan_id: str) -> ScanDetailResponse:
+    def get_scan_detail_endpoint(scan_id: str) -> ScanDetailResponse:
         """Fetch a scan run summary and all scanned page comparison results."""
         _validate_safe_id(scan_id, "scan_id")
         scan = runtime.storage.get_scan_run(scan_id)
@@ -1738,7 +1714,7 @@ def create_site_router(
         "/api/scans/{scan_id}",
         tags=["scans"],
     )
-    async def delete_scan_history_endpoint(scan_id: str) -> dict[str, Any]:
+    def delete_scan_history_endpoint(scan_id: str) -> dict[str, Any]:
         """Remove a scan entry from Scan History without deleting snapshots or site history."""
         _validate_safe_id(scan_id, "scan_id")
         deleted = runtime.storage.delete_scan_run(scan_id)
@@ -1754,7 +1730,7 @@ def create_site_router(
         response_model=EventComparisonResponse,
         tags=["change-events"],
     )
-    async def get_event_comparison_endpoint(event_id: str) -> EventComparisonResponse:
+    def get_event_comparison_endpoint(event_id: str) -> EventComparisonResponse:
         """Return structured HTML/DOM, component, entity, and layout comparison for a change event."""
         _validate_safe_id(event_id, "event_id")
         event = runtime.storage.get_change_event(event_id)

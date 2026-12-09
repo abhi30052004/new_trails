@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shlex
+import sys
 import time
 from contextlib import suppress
 from types import TracebackType
@@ -89,6 +92,7 @@ class BrowserSession:
         allow_private_urls: bool = False,
         user_agent: str | None = None,
         default_timeout_ms: int | None = None,
+        handle_signals: bool = False,
     ) -> None:
         self.headless = headless
         self.viewport_width = viewport_width
@@ -96,6 +100,7 @@ class BrowserSession:
         self.allow_private_urls = allow_private_urls
         self.user_agent = user_agent
         self.default_timeout_ms = default_timeout_ms
+        self.handle_signals = handle_signals
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -103,20 +108,53 @@ class BrowserSession:
         self._host_validation_cache: dict[tuple[str, int], tuple[float, str | None]] = {}
         self._inflight_host_checks: dict[tuple[str, int], asyncio.Task[str | None]] = {}
         self.last_blocked_error: str | None = None
+        self._closing: bool = False
+        self.browser_disconnected: bool = False
+        self.page_crashed: bool = False
+        self.crash_reason: str | None = None
 
     async def _launch_browser(self) -> Browser:
-        """Launch Playwright Chromium, falling back to installed Chrome/Edge channels if needed."""
+        """Launch Playwright Chromium with container-safe flags and local Chrome/Edge fallback."""
         assert self._playwright is not None
+        raw_args = os.getenv("SCRAPER_CHROMIUM_ARGS", "").strip()
+        if raw_args:
+            launch_args = shlex.split(raw_args)
+        elif sys.platform.startswith("linux"):
+            launch_args = [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ]
+        else:
+            launch_args = []
+
+        executable_path = os.getenv("SCRAPER_CHROMIUM_EXECUTABLE_PATH", "").strip() or None
+        launch_kwargs: dict[str, object] = {
+            "headless": self.headless,
+            "handle_sigint": self.handle_signals,
+            "handle_sigterm": self.handle_signals,
+            "handle_sighup": self.handle_signals,
+        }
+        if launch_args:
+            launch_kwargs["args"] = launch_args
+        if executable_path:
+            launch_kwargs["executable_path"] = executable_path
+
         try:
-            return await self._playwright.chromium.launch(headless=self.headless)
+            return await self._playwright.chromium.launch(**launch_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
-            if "Executable doesn't exist" not in str(exc):
+            if "Executable doesn't exist" not in str(exc) or executable_path:
                 raise
             for channel in ("chrome", "msedge"):
                 with suppress(Exception):
                     return await self._playwright.chromium.launch(
                         headless=self.headless,
                         channel=channel,
+                        args=launch_args or None,
+                        handle_sigint=self.handle_signals,
+                        handle_sigterm=self.handle_signals,
+                        handle_sighup=self.handle_signals,
                     )
             raise
 
@@ -162,6 +200,10 @@ class BrowserSession:
 
     async def _guard_network_route(self, route: Route) -> None:
         """Validate every outbound browser network request (documents and subresources) against SSRF."""
+        if self._closing:
+            with suppress(Exception):
+                await route.abort("aborted")
+            return
         req_url = route.request.url
         scheme = req_url.split(":", 1)[0].lower() if ":" in req_url else ""
         if scheme in {"data", "blob", "about"}:
@@ -207,20 +249,47 @@ class BrowserSession:
         with suppress(Exception):
             await route.continue_()
 
+    def _attach_lifecycle_listeners(self, page: Page) -> None:
+        """Track unexpected browser disconnects or page crashes distinct from intentional shutdown."""
+        def _on_page_crash(*_args: object) -> None:
+            if not self._closing:
+                self.page_crashed = True
+                self.crash_reason = "Page renderer process crashed."
+
+        with suppress(Exception):
+            page.on("crash", _on_page_crash)
+
     async def reset_page(self) -> Page:
         """Replace a closed or wedged page within the same context while keeping the SSRF guard."""
         assert self._context is not None
         if self.page is not None and not self.page.is_closed():
             with suppress(Exception):
+                await self.page.unroute_all(behavior="ignoreErrors")
+            with suppress(Exception):
                 await self.page.close()
         self.page = await self._context.new_page()
+        self._attach_lifecycle_listeners(self.page)
         if not self.allow_private_urls:
             await self.page.route("**/*", self._guard_network_route)
         return self.page
 
     async def __aenter__(self) -> BrowserSession:
+        self._closing = False
+        self.browser_disconnected = False
+        self.page_crashed = False
+        self.crash_reason = None
         self._playwright = await async_playwright().start()
         self._browser = await self._launch_browser()
+
+        def _on_browser_disconnected(*_args: object) -> None:
+            if not self._closing:
+                self.browser_disconnected = True
+                if not self.crash_reason:
+                    self.crash_reason = "Browser disconnected unexpectedly."
+
+        with suppress(Exception):
+            self._browser.on("disconnected", _on_browser_disconnected)
+
         resolved_user_agent = self.user_agent or _build_desktop_user_agent(self._browser)
         self._context = await self._browser.new_context(
             viewport={"width": self.viewport_width, "height": self.viewport_height},
@@ -231,6 +300,7 @@ class BrowserSession:
             self._context.set_default_timeout(self.default_timeout_ms)
             self._context.set_default_navigation_timeout(self.default_timeout_ms)
         self.page = await self._context.new_page()
+        self._attach_lifecycle_listeners(self.page)
         if not self.allow_private_urls:
             await self.page.route("**/*", self._guard_network_route)
         return self
@@ -241,21 +311,39 @@ class BrowserSession:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        for task in list(self._inflight_host_checks.values()):
-            task.cancel()
+        self._closing = True
+        inflight_tasks = list(self._inflight_host_checks.values())
         self._inflight_host_checks.clear()
-        if self.page is not None:
-            with suppress(Exception):
-                await self.page.close()
-        if self._context is not None:
-            with suppress(Exception):
-                await self._context.close()
-        if self._browser is not None:
-            with suppress(Exception):
-                await self._browser.close()
-        if self._playwright is not None:
-            with suppress(Exception):
-                await self._playwright.stop()
+        for task in inflight_tasks:
+            task.cancel()
+        if inflight_tasks:
+            with suppress(BaseException):
+                await asyncio.gather(*inflight_tasks, return_exceptions=True)
+
+        page = self.page
+        context = self._context
+        browser = self._browser
+        playwright = self._playwright
+        self.page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+
+        if page is not None:
+            with suppress(BaseException):
+                await asyncio.wait_for(page.unroute_all(behavior="ignoreErrors"), timeout=2.0)
+            with suppress(BaseException):
+                if not page.is_closed():
+                    await asyncio.wait_for(page.close(), timeout=3.0)
+        if context is not None:
+            with suppress(BaseException):
+                await asyncio.wait_for(context.close(), timeout=4.0)
+        if browser is not None:
+            with suppress(BaseException):
+                await asyncio.wait_for(browser.close(), timeout=5.0)
+        if playwright is not None:
+            with suppress(BaseException):
+                await asyncio.wait_for(playwright.stop(), timeout=5.0)
 
 
 async def navigate_to_url(

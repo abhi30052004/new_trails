@@ -32,6 +32,7 @@ import {
   fetchEventComparison,
   fetchEventEvidence,
   fetchPageSnapshots,
+  isAbortError,
   resolveMonitorAssetUrl,
   resolveSnapshotScreenshotUrl,
 } from "../api";
@@ -287,9 +288,9 @@ export function NewScanPanel({
               id="scan-max-pages"
               type="number"
               min={1}
-              max={200}
+              max={1000}
               value={maxPages}
-              onChange={(e) => setMaxPages(Math.max(1, Math.min(200, Number(e.target.value) || 10)))}
+              onChange={(e) => setMaxPages(Math.max(1, Math.min(1000, Number(e.target.value) || 10)))}
               className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-500 focus:outline-none"
             />
           </div>
@@ -1012,26 +1013,51 @@ function DetailedChangeViewer({
     setDiffDims(null);
   }, [page.result_id, page.event_id]);
 
-  const loadExtra = useCallback(async () => {
-    setLoadingExtra(true);
-    try {
-      const [compRes, evRes, snapsRes] = await Promise.all([
-        page.event_id ? fetchEventComparison(page.event_id).catch(() => null) : Promise.resolve(null),
-        page.event_id ? fetchEventEvidence(page.event_id).catch(() => null) : Promise.resolve(null),
-        page.page_id ? fetchPageSnapshots(page.page_id, 50).catch(() => null) : Promise.resolve(null),
-      ]);
-      setComparison(compRes);
-      setEvidence(evRes);
-      if (snapsRes?.snapshots) {
-        setSnapshots(snapsRes.snapshots);
+  const loadExtra = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingExtra(true);
+      try {
+        const [compRes, evRes, snapsRes] = await Promise.all([
+          page.event_id
+            ? fetchEventComparison(page.event_id, { signal }).catch((err) => {
+                if (isAbortError(err)) throw err;
+                return null;
+              })
+            : Promise.resolve(null),
+          page.event_id
+            ? fetchEventEvidence(page.event_id, { signal }).catch((err) => {
+                if (isAbortError(err)) throw err;
+                return null;
+              })
+            : Promise.resolve(null),
+          page.page_id
+            ? fetchPageSnapshots(page.page_id, 50, { signal }).catch((err) => {
+                if (isAbortError(err)) throw err;
+                return null;
+              })
+            : Promise.resolve(null),
+        ]);
+        if (signal?.aborted) return;
+        setComparison(compRes);
+        setEvidence(evRes);
+        if (snapsRes?.snapshots) {
+          setSnapshots(snapsRes.snapshots);
+        }
+      } catch (err) {
+        if (isAbortError(err)) return;
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingExtra(false);
+        }
       }
-    } finally {
-      setLoadingExtra(false);
-    }
-  }, [page.event_id, page.page_id]);
+    },
+    [page.event_id, page.page_id]
+  );
 
   useEffect(() => {
-    void loadExtra();
+    const controller = new AbortController();
+    void loadExtra(controller.signal);
+    return () => controller.abort();
   }, [loadExtra]);
 
   const textDetails = useMemo(
@@ -1729,6 +1755,11 @@ export function ScreenshotLightboxModal({
     return list;
   }, [page]);
 
+  const pageKey = page?.result_id ?? null;
+  const pageEventId = page?.event_id ?? null;
+  const pageBeforeUrl = page?.before_screenshot_url ?? null;
+  const pageDiffUrl = page?.diff_screenshot_url ?? null;
+
   useEffect(() => {
     setMode(initialMode);
     setSelectedRegionIndex(initialRegionIndex ?? null);
@@ -1740,7 +1771,7 @@ export function ScreenshotLightboxModal({
     setOverlayDims(null);
     setProbedRefWidth(null);
     setSingleFailed(false);
-    if (!page) {
+    if (!pageKey) {
       setEvidence(null);
       return;
     }
@@ -1750,8 +1781,9 @@ export function ScreenshotLightboxModal({
       setActiveImageKey(availableImages[0].key);
     }
     const refSrc =
-      resolveMonitorAssetUrl(page.before_screenshot_url) ??
-      resolveMonitorAssetUrl(page.diff_screenshot_url);
+      resolveMonitorAssetUrl(pageBeforeUrl) ??
+      resolveMonitorAssetUrl(pageDiffUrl);
+    const controller = new AbortController();
     let cancelled = false;
     if (refSrc) {
       const probe = new window.Image();
@@ -1762,23 +1794,26 @@ export function ScreenshotLightboxModal({
       };
       probe.src = refSrc;
     }
-    if (!page.event_id) {
+    if (!pageEventId) {
       setEvidence(null);
       return () => {
         cancelled = true;
+        controller.abort();
       };
     }
-    fetchEventEvidence(page.event_id)
+    fetchEventEvidence(pageEventId, { signal: controller.signal })
       .then((res) => {
         if (!cancelled) setEvidence(res);
       })
-      .catch(() => {
-        if (!cancelled) setEvidence(null);
+      .catch((err) => {
+        if (!cancelled && !isAbortError(err)) setEvidence(null);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [page, initialMode, initialImage, initialRegionIndex, availableImages]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageKey, pageEventId, pageBeforeUrl, pageDiffUrl, initialMode, initialImage, initialRegionIndex]);
 
   useEffect(() => {
     setSingleDims(null);

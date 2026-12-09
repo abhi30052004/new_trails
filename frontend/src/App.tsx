@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Camera, RefreshCw, Trash2 } from "lucide-react";
 import {
   clearDatabase,
@@ -10,6 +10,7 @@ import {
   fetchScanQueue,
   fetchScans,
   fetchSites,
+  isAbortError,
   startScan,
 } from "./api";
 import {
@@ -36,6 +37,11 @@ import type {
 } from "./types";
 
 const INVENTORY_PAGE_LIMIT = 15;
+const ACTIVE_SCAN_POLL_MS = 3000;
+const BACKGROUND_QUEUE_POLL_MS = 5000;
+const MAX_BACKOFF_MS = 60000;
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+const SEARCH_DEBOUNCE_MS = 250;
 
 export default function App() {
   const [scans, setScans] = useState<ScanRunRecord[]>([]);
@@ -52,6 +58,7 @@ export default function App() {
   const [pageCategoryFilter, setPageCategoryFilter] = useState<PageCategory | "">("");
   const [pageStatusFilter, setPageStatusFilter] = useState<PageMonitoringStatus | "">("");
   const [pageSearch, setPageSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [pageOffset, setPageOffset] = useState(0);
 
   const [loadingList, setLoadingList] = useState(true);
@@ -59,6 +66,7 @@ export default function App() {
   const [submittingScan, setSubmittingScan] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [backendConnected, setBackendConnected] = useState<boolean>(true);
+  const [pollFailureCount, setPollFailureCount] = useState(0);
   const [lightboxState, setLightboxState] = useState<{
     page: ScanPageResultRecord;
     mode: LightboxMode;
@@ -70,114 +78,338 @@ export default function App() {
   const [clearError, setClearError] = useState<string | null>(null);
   const [resetCounter, setResetCounter] = useState(0);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(pageSearch);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [pageSearch]);
+
   const selectedSite = useMemo(
     () => sites.find((s) => s.site_id === selectedSiteId) ?? null,
     [sites, selectedSiteId]
   );
 
-  const loadScansAndSites = useCallback(async () => {
+  const checkBackendHealth = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
     try {
-      const [h, mh, scansRes, sitesRes, queueRes] = await Promise.all([
-        fetchHealth().catch(() => null),
-        fetchMonitorHealth().catch(() => null),
-        fetchScans(50, selectedSiteId ?? undefined),
-        fetchSites().catch(() => ({ total: 0, sites: [] as RegisteredSite[] })),
-        fetchScanQueue({ site_id: selectedSiteId ?? undefined, limit: 50 }).catch(() => null),
+      const [h, mh] = await Promise.all([
+        fetchHealth({ signal }).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return null;
+        }),
+        fetchMonitorHealth({ signal }).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return null;
+        }),
       ]);
-      setBackendConnected(Boolean(h?.database_connected && mh?.database_connected));
-      setScans(scansRes.scans);
-      setSites(sitesRes.sites);
-      setQueueSummary(queueRes);
-      if (selectedSiteId && !sitesRes.sites.some((s) => s.site_id === selectedSiteId)) {
-        setSelectedSiteId(null);
-      }
-      setSelectedScanId((prev) => {
-        if (prev && scansRes.scans.some((s) => s.scan_id === prev)) return prev;
-        return scansRes.scans[0]?.scan_id ?? null;
-      });
-    } catch {
-      setBackendConnected(false);
-    } finally {
-      setLoadingList(false);
-    }
-  }, [selectedSiteId]);
-
-  const loadInventory = useCallback(async () => {
-    setInventoryLoading(true);
-    try {
-      const res = await fetchPagesOverview({
-        site_id: selectedSiteId ?? undefined,
-        page_category: pageCategoryFilter || undefined,
-        monitoring_status: pageStatusFilter || undefined,
-        search: pageSearch.trim() || undefined,
-        limit: INVENTORY_PAGE_LIMIT,
-        offset: pageOffset,
-      });
-      setInventoryPages(res.pages);
-      setInventoryTotal(res.total);
-    } catch {
-      setInventoryPages([]);
-      setInventoryTotal(0);
-    } finally {
-      setInventoryLoading(false);
-    }
-  }, [selectedSiteId, pageCategoryFilter, pageStatusFilter, pageSearch, pageOffset]);
-
-  const loadSelectedDetail = useCallback(async (scanId: string | null) => {
-    if (!scanId) {
-      setSelectedScan(null);
-      setScanPages([]);
-      return;
-    }
-    setLoadingDetail(true);
-    try {
-      const res = await fetchScanDetail(scanId);
-      setSelectedScan(res.scan);
-      setScanPages(res.pages);
-      setScans((prev) => prev.map((s) => (s.scan_id === res.scan.scan_id ? res.scan : s)));
-    } catch {
-      setSelectedScan(null);
-      setScanPages([]);
-    } finally {
-      setLoadingDetail(false);
+      if (!mountedRef.current || signal?.aborted) return false;
+      const ok = Boolean(h?.database_connected && mh?.database_connected);
+      setBackendConnected(ok);
+      return ok;
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      if (mountedRef.current) setBackendConnected(false);
+      return false;
     }
   }, []);
 
+  const loadScansAndSites = useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      try {
+        const [scansRes, sitesRes, queueRes] = await Promise.all([
+          fetchScans(50, selectedSiteId ?? undefined, { signal }),
+          fetchSites({ signal }),
+          fetchScanQueue({ site_id: selectedSiteId ?? undefined, limit: 0 }, { signal }).catch(
+            (err) => {
+              if (isAbortError(err)) throw err;
+              return null;
+            }
+          ),
+        ]);
+        if (!mountedRef.current || signal?.aborted) return true;
+        setBackendConnected(true);
+        setScans(scansRes.scans);
+        setSites(sitesRes.sites);
+        if (queueRes !== null) {
+          setQueueSummary(queueRes);
+        }
+        if (selectedSiteId && !sitesRes.sites.some((s) => s.site_id === selectedSiteId)) {
+          setSelectedSiteId(null);
+        }
+        setSelectedScanId((prev) => {
+          if (prev && scansRes.scans.some((s) => s.scan_id === prev)) return prev;
+          return scansRes.scans[0]?.scan_id ?? null;
+        });
+        return true;
+      } catch (err) {
+        if (isAbortError(err)) return true;
+        if (mountedRef.current) {
+          setBackendConnected(false);
+        }
+        return false;
+      } finally {
+        if (mountedRef.current && !signal?.aborted) {
+          setLoadingList(false);
+        }
+      }
+    },
+    [selectedSiteId]
+  );
+
+  const loadInventory = useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      setInventoryLoading(true);
+      try {
+        const res = await fetchPagesOverview(
+          {
+            site_id: selectedSiteId ?? undefined,
+            page_category: pageCategoryFilter || undefined,
+            monitoring_status: pageStatusFilter || undefined,
+            search: debouncedSearch.trim() || undefined,
+            limit: INVENTORY_PAGE_LIMIT,
+            offset: pageOffset,
+          },
+          { signal }
+        );
+        if (!mountedRef.current || signal?.aborted) return true;
+        setInventoryPages(res.pages);
+        setInventoryTotal(res.total);
+        return true;
+      } catch (err) {
+        if (isAbortError(err)) return true;
+        if (mountedRef.current) {
+          setInventoryPages([]);
+          setInventoryTotal(0);
+        }
+        return false;
+      } finally {
+        if (mountedRef.current && !signal?.aborted) {
+          setInventoryLoading(false);
+        }
+      }
+    },
+    [selectedSiteId, pageCategoryFilter, pageStatusFilter, debouncedSearch, pageOffset]
+  );
+
+  const loadSelectedDetail = useCallback(
+    async (scanId: string | null, signal?: AbortSignal): Promise<boolean> => {
+      if (!scanId) {
+        if (mountedRef.current) {
+          setSelectedScan(null);
+          setScanPages([]);
+        }
+        return true;
+      }
+      setLoadingDetail(true);
+      try {
+        const res = await fetchScanDetail(scanId, { signal });
+        if (!mountedRef.current || signal?.aborted) return true;
+        setSelectedScan(res.scan);
+        setScanPages(res.pages);
+        setScans((prev) => {
+          const idx = prev.findIndex((s) => s.scan_id === res.scan.scan_id);
+          if (idx === -1) return prev;
+          const existing = prev[idx];
+          if (
+            existing.status === res.scan.status &&
+            existing.pages_scanned === res.scan.pages_scanned &&
+            existing.changed_count === res.scan.changed_count &&
+            existing.failed_count === res.scan.failed_count
+          ) {
+            return prev;
+          }
+          const next = [...prev];
+          next[idx] = res.scan;
+          return next;
+        });
+        return true;
+      } catch (err) {
+        if (isAbortError(err)) return true;
+        if (mountedRef.current) {
+          setSelectedScan(null);
+          setScanPages([]);
+        }
+        return false;
+      } finally {
+        if (mountedRef.current && !signal?.aborted) {
+          setLoadingDetail(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Initial health check on mount
   useEffect(() => {
-    void loadScansAndSites();
+    const controller = new AbortController();
+    void checkBackendHealth(controller.signal);
+    return () => controller.abort();
+  }, [checkBackendHealth]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadScansAndSites(controller.signal);
+    return () => controller.abort();
   }, [loadScansAndSites]);
 
   useEffect(() => {
-    void loadInventory();
+    const controller = new AbortController();
+    void loadInventory(controller.signal);
+    return () => controller.abort();
   }, [loadInventory]);
 
   useEffect(() => {
-    void loadSelectedDetail(selectedScanId);
+    const controller = new AbortController();
+    void loadSelectedDetail(selectedScanId, controller.signal);
+    return () => controller.abort();
   }, [selectedScanId, loadSelectedDetail]);
 
-  // Poll live while any scan in history (or the selected scan) is running
-  useEffect(() => {
-    const anyRunning =
-      scans.some((s) => s.status === "running") ||
-      selectedScan?.status === "running" ||
-      (queueSummary?.running ?? 0) > 0;
-    if (!anyRunning) return;
+  const anyScanRunning =
+    scans.some((s) => s.status === "running") || selectedScan?.status === "running";
+  const anyQueueRunning = (queueSummary?.running ?? 0) > 0;
+  const isPollingActive = anyScanRunning || anyQueueRunning;
 
-    const timer = window.setInterval(() => {
-      void loadScansAndSites();
-      void loadInventory();
-      if (selectedScanId) {
-        void loadSelectedDetail(selectedScanId);
+  const selectedScanIdRef = useRef<string | null>(selectedScanId);
+  selectedScanIdRef.current = selectedScanId;
+  const loadScansAndSitesRef = useRef(loadScansAndSites);
+  loadScansAndSitesRef.current = loadScansAndSites;
+  const loadInventoryRef = useRef(loadInventory);
+  loadInventoryRef.current = loadInventory;
+  const loadSelectedDetailRef = useRef(loadSelectedDetail);
+  loadSelectedDetailRef.current = loadSelectedDetail;
+  const anyScanRunningRef = useRef(anyScanRunning);
+  anyScanRunningRef.current = anyScanRunning;
+
+  // Sequential, visibility-aware polling with AbortController and exponential backoff
+  useEffect(() => {
+    if (!isPollingActive) {
+      setPollFailureCount(0);
+      return;
+    }
+    if (pollFailureCount >= MAX_CONSECUTIVE_POLL_FAILURES) {
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: number | null = null;
+    let activeController: AbortController | null = null;
+    let inFlight = false;
+    let failures = pollFailureCount;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
       }
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [scans, selectedScan?.status, queueSummary?.running, selectedScanId, loadScansAndSites, loadInventory, loadSelectedDetail]);
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled || document.hidden) return;
+      clearTimer();
+      timerId = window.setTimeout(() => {
+        void runTick();
+      }, delayMs);
+    };
+
+    const runTick = async () => {
+      if (cancelled || document.hidden || inFlight) return;
+      if (failures >= MAX_CONSECUTIVE_POLL_FAILURES) return;
+
+      inFlight = true;
+      activeController = new AbortController();
+      const { signal } = activeController;
+
+      try {
+        const currentScanId = selectedScanIdRef.current;
+        const results = await Promise.all([
+          loadScansAndSitesRef.current(signal),
+          loadInventoryRef.current(signal),
+          currentScanId
+            ? loadSelectedDetailRef.current(currentScanId, signal)
+            : Promise.resolve(true),
+        ]);
+        if (cancelled || signal.aborted) return;
+
+        const allOk = results.every(Boolean);
+        if (allOk) {
+          if (failures !== 0) {
+            failures = 0;
+            if (mountedRef.current) setPollFailureCount(0);
+          }
+          const baseMs = anyScanRunningRef.current
+            ? ACTIVE_SCAN_POLL_MS
+            : BACKGROUND_QUEUE_POLL_MS;
+          scheduleNext(baseMs);
+        } else {
+          failures += 1;
+          if (mountedRef.current) setPollFailureCount(failures);
+          if (failures < MAX_CONSECUTIVE_POLL_FAILURES) {
+            const baseMs = anyScanRunningRef.current
+              ? ACTIVE_SCAN_POLL_MS
+              : BACKGROUND_QUEUE_POLL_MS;
+            const backoffMs = Math.min(MAX_BACKOFF_MS, baseMs * 2 ** (failures - 1));
+            scheduleNext(backoffMs);
+          }
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        clearTimer();
+        activeController?.abort();
+      } else if (!inFlight && failures < MAX_CONSECUTIVE_POLL_FAILURES) {
+        void runTick();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    const initialDelay =
+      failures > 0
+        ? Math.min(MAX_BACKOFF_MS, ACTIVE_SCAN_POLL_MS * 2 ** (failures - 1))
+        : anyScanRunning
+          ? ACTIVE_SCAN_POLL_MS
+          : BACKGROUND_QUEUE_POLL_MS;
+    if (!document.hidden) {
+      scheduleNext(initialDelay);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      activeController?.abort();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [isPollingActive, pollFailureCount]);
+
+  const handleManualRefresh = useCallback(() => {
+    setPollFailureCount(0);
+    void checkBackendHealth();
+    void loadScansAndSites();
+    void loadInventory();
+    if (selectedScanId) {
+      void loadSelectedDetail(selectedScanId);
+    }
+  }, [checkBackendHealth, loadScansAndSites, loadInventory, loadSelectedDetail, selectedScanId]);
 
   const handleStartScan = async (payload: ScanStartPayload) => {
     setSubmittingScan(true);
     setScanError(null);
+    setPollFailureCount(0);
     try {
       const created = await startScan(payload);
+      if (!mountedRef.current) return;
       setScans((prev) => [created, ...prev]);
       setSelectedScanId(created.scan_id);
       setSelectedScan(created);
@@ -185,9 +417,13 @@ export default function App() {
       void loadScansAndSites();
       void loadInventory();
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : "Failed to start scan.");
+      if (mountedRef.current) {
+        setScanError(err instanceof Error ? err.message : "Failed to start scan.");
+      }
     } finally {
-      setSubmittingScan(false);
+      if (mountedRef.current) {
+        setSubmittingScan(false);
+      }
     }
   };
 
@@ -277,11 +513,7 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => {
-                void loadScansAndSites();
-                void loadInventory();
-                if (selectedScanId) void loadSelectedDetail(selectedScanId);
-              }}
+              onClick={handleManualRefresh}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />

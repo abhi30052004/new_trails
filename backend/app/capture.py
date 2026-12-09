@@ -35,33 +35,21 @@ from .config import (
     validate_http_url,
 )
 from .database import create_execution, update_execution
+from .object_storage import NeonObjectStorage
 
 logger = logging.getLogger(__name__)
 MAX_SINGLE_SHOT_HEIGHT_PX = 15000
 MAX_CAPTURE_HEIGHT_PX = 40000
 
 
-def _to_portable_path(file_path: Path, storage_dir: Path) -> str:
-    """Convert a screenshot or metadata path into a portable relative POSIX path."""
-    try:
-        rel = file_path.relative_to(storage_dir.parent)
-        return rel.as_posix()
-    except ValueError:
-        try:
-            rel = file_path.relative_to(storage_dir)
-            return rel.as_posix()
-        except ValueError:
-            return file_path.as_posix()
-
-
 async def _capture_tiled_full_page(
     page: Page,
-    output_path: Path,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    output_key: str,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     total_height: int,
-) -> list[str]:
-    """Capture tall pages via viewport tiles, saving scroll_NNN.png tiles and stitching full_page.png."""
+) -> tuple[list[str], bytes]:
+    """Capture tall pages via viewport tiles, storing scroll_NNN.png tiles and stitched full_page.png in Neon."""
     capped_height = min(total_height, MAX_CAPTURE_HEIGHT_PX)
     viewport_height: int = await page.evaluate("() => window.innerHeight")
     viewport_width: int = await page.evaluate("() => window.innerWidth")
@@ -94,9 +82,9 @@ async def _capture_tiled_full_page(
 
             actual_y: int = await page.evaluate("() => Math.round(window.scrollY)")
             tile_bytes = await page.screenshot(full_page=False)
-            tile_file = screenshots_dir / f"scroll_{tile_idx:03d}.png"
-            tile_file.write_bytes(tile_bytes)
-            scroll_paths.append(_to_portable_path(tile_file, storage_dir))
+            tile_key = f"{object_prefix}/scroll_{tile_idx:03d}.png"
+            object_store.put_bytes(tile_key, tile_bytes, content_type="image/png")
+            scroll_paths.append(tile_key)
             tile_idx += 1
 
             with Image.open(BytesIO(tile_bytes)) as raw_tile:
@@ -126,8 +114,11 @@ async def _capture_tiled_full_page(
                 """
             )
 
-    canvas.save(str(output_path), format="PNG")
-    return scroll_paths
+    buf = BytesIO()
+    canvas.save(buf, format="PNG")
+    stitched_bytes = buf.getvalue()
+    object_store.put_bytes(output_key, stitched_bytes, content_type="image/png")
+    return scroll_paths, stitched_bytes
 
 
 async def scroll_and_wait(
@@ -190,37 +181,30 @@ async def scroll_and_wait(
     await page.wait_for_timeout(300)
 
 
-async def _capture_full_page_to_file(
+async def _capture_full_page_to_object(
     page: Page,
-    output_path: Path,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    output_key: str,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     *,
     save_tiles: bool = True,
-) -> list[str]:
-    """Capture full page using single-shot or tiled stitching if taller than MAX_SINGLE_SHOT_HEIGHT_PX."""
+) -> tuple[list[str], bytes]:
+    """Capture full page using single-shot or tiled stitching and persist to Neon object storage."""
     total_height: int = await page.evaluate(
         "() => Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)"
     )
     if total_height > MAX_SINGLE_SHOT_HEIGHT_PX:
-        if save_tiles:
-            return await _capture_tiled_full_page(
-                page,
-                output_path,
-                screenshots_dir,
-                storage_dir,
-                total_height,
-            )
-        await _capture_tiled_full_page(
+        scroll_paths, stitched = await _capture_tiled_full_page(
             page,
-            output_path,
-            screenshots_dir,
-            storage_dir,
+            output_key,
+            object_prefix,
+            object_store,
             total_height,
         )
-        return []
-    await page.screenshot(path=str(output_path), full_page=True)
-    return []
+        return (scroll_paths if save_tiles else []), stitched
+    shot_bytes = await page.screenshot(full_page=True)
+    object_store.put_bytes(output_key, shot_bytes, content_type="image/png")
+    return [], shot_bytes
 
 
 SKIPPED_LINK_EXTENSIONS: tuple[str, ...] = (
@@ -297,13 +281,13 @@ async def _crawl_site_pages(
     start_url: str,
     seed_links: list[str],
     options: ResolvedCaptureOptions,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     allow_private_urls: bool,
 ) -> tuple[list[str], int]:
     """Breadth-first crawl of same-site links, saving a full-page screenshot per discovered page.
 
-    Returns (portable screenshot paths, load-more clicks). The start page itself is not re-captured.
+    Returns (object keys, load-more clicks). The start page itself is not re-captured.
     """
     base_host = (urlparse(start_url).hostname or "").lower()
     start_norm = _normalize_crawl_url(start_url) or start_url
@@ -354,15 +338,15 @@ async def _crawl_site_pages(
                 )
 
             page_num += 1
-            shot_file = screenshots_dir / f"site_{page_num:03d}_{_slug_for_url(landed)}.png"
-            await _capture_full_page_to_file(
+            shot_key = f"{object_prefix}/site_{page_num:03d}_{_slug_for_url(landed)}.png"
+            await _capture_full_page_to_object(
                 page,
-                shot_file,
-                screenshots_dir,
-                storage_dir,
+                shot_key,
+                object_prefix,
+                object_store,
                 save_tiles=False,
             )
-            saved_paths.append(_to_portable_path(shot_file, storage_dir))
+            saved_paths.append(shot_key)
             remaining -= 1
 
             for link in await _extract_same_site_links(page, base_host):
@@ -379,8 +363,8 @@ async def _crawl_site_pages(
 async def _capture_with_browser(
     url: str,
     options: ResolvedCaptureOptions,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     allow_private_urls: bool,
 ) -> tuple[str, str, str | None, str | None, list[str], list[str], list[int] | None, list[int] | None, int, int]:
     """Run Playwright browser navigation, Load More, pagination, and screenshot capture."""
@@ -418,10 +402,11 @@ async def _capture_with_browser(
         pages_captured = 1
 
         if options.capture_viewport:
-            vp_file = screenshots_dir / "viewport.png"
-            await page.screenshot(path=str(vp_file), full_page=False)
-            viewport_path = _to_portable_path(vp_file, storage_dir)
-            with Image.open(vp_file) as im:
+            vp_key = f"{object_prefix}/viewport.png"
+            vp_bytes = await page.screenshot(full_page=False)
+            object_store.put_bytes(vp_key, vp_bytes, content_type="image/png")
+            viewport_path = vp_key
+            with Image.open(BytesIO(vp_bytes)) as im:
                 vp_dims = [im.width, im.height]
 
         if options.enable_long_scroll:
@@ -447,16 +432,16 @@ async def _capture_with_browser(
                 )
 
         if options.capture_full_page:
-            fp_file = screenshots_dir / "full_page.png"
-            scroll_paths = await _capture_full_page_to_file(
+            fp_key = f"{object_prefix}/full_page.png"
+            scroll_paths, fp_bytes = await _capture_full_page_to_object(
                 page,
-                fp_file,
-                screenshots_dir,
-                storage_dir,
+                fp_key,
+                object_prefix,
+                object_store,
                 save_tiles=True,
             )
-            full_page_path = _to_portable_path(fp_file, storage_dir)
-            with Image.open(fp_file) as im:
+            full_page_path = fp_key
+            with Image.open(BytesIO(fp_bytes)) as im:
                 fp_dims = [im.width, im.height]
 
         page_title = await page.title()
@@ -513,15 +498,15 @@ async def _capture_with_browser(
                         max_clicks=options.max_load_more_clicks,
                     )
 
-                page_file = screenshots_dir / f"page_{page_num:03d}.png"
-                await _capture_full_page_to_file(
+                page_key = f"{object_prefix}/page_{page_num:03d}.png"
+                await _capture_full_page_to_object(
                     page,
-                    page_file,
-                    screenshots_dir,
-                    storage_dir,
+                    page_key,
+                    object_prefix,
+                    object_store,
                     save_tiles=False,
                 )
-                page_paths.append(_to_portable_path(page_file, storage_dir))
+                page_paths.append(page_key)
                 pages_captured += 1
 
         if options.crawl_site:
@@ -530,8 +515,8 @@ async def _capture_with_browser(
                 final_url,
                 crawl_seed_links,
                 options,
-                screenshots_dir,
-                storage_dir,
+                object_prefix,
+                object_store,
                 allow_private_urls,
             )
             page_paths.extend(site_paths)
@@ -555,8 +540,8 @@ async def _capture_with_browser(
 async def _capture_with_timeout(
     url: str,
     options: ResolvedCaptureOptions,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     allow_private_urls: bool,
     overall_timeout_s: float,
 ) -> tuple[str, str, str | None, str | None, list[str], list[str], list[int] | None, list[int] | None, int, int]:
@@ -565,8 +550,8 @@ async def _capture_with_timeout(
         _capture_with_browser(
             url=url,
             options=options,
-            screenshots_dir=screenshots_dir,
-            storage_dir=storage_dir,
+            object_prefix=object_prefix,
+            object_store=object_store,
             allow_private_urls=allow_private_urls,
         ),
         timeout=overall_timeout_s,
@@ -576,8 +561,8 @@ async def _capture_with_timeout(
 def _run_in_proactor_loop(
     url: str,
     options: ResolvedCaptureOptions,
-    screenshots_dir: Path,
-    storage_dir: Path,
+    object_prefix: str,
+    object_store: NeonObjectStorage,
     allow_private_urls: bool,
     overall_timeout_s: float,
 ) -> tuple[str, str, str | None, str | None, list[str], list[str], list[int] | None, list[int] | None, int, int]:
@@ -586,8 +571,8 @@ def _run_in_proactor_loop(
         _capture_with_timeout(
             url=url,
             options=options,
-            screenshots_dir=screenshots_dir,
-            storage_dir=storage_dir,
+            object_prefix=object_prefix,
+            object_store=object_store,
             allow_private_urls=allow_private_urls,
             overall_timeout_s=overall_timeout_s,
         ),
@@ -595,9 +580,12 @@ def _run_in_proactor_loop(
     )
 
 
-def _write_metadata_json(execution_dir: Path, record: ExecutionRecord) -> None:
-    """Persist capture metadata.json inside the execution folder."""
-    metadata_file = execution_dir / "metadata.json"
+def _write_metadata_json(
+    object_store: NeonObjectStorage,
+    metadata_key: str,
+    record: ExecutionRecord,
+) -> None:
+    """Persist capture metadata.json in Neon object storage."""
     payload = {
         "execution_id": record.execution_id,
         "domain": record.domain,
@@ -621,7 +609,7 @@ def _write_metadata_json(execution_dir: Path, record: ExecutionRecord) -> None:
         },
         "error_details": record.error_details,
     }
-    metadata_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    object_store.put_json(metadata_key, payload)
 
 
 async def capture_website(
@@ -629,24 +617,24 @@ async def capture_website(
     options: CaptureOptions,
     settings: Settings,
 ) -> ExecutionRecord:
-    """Navigate to a URL, capture screenshots into storage/<domain>/<id>/screenshots/, and persist metadata."""
+    """Navigate to a URL, capture screenshots into Neon object storage, and persist metadata."""
     resolved = settings.resolve_options(options)
     execution_id = str(uuid.uuid4())
     domain = sanitize_domain(url)
     timestamp = datetime.now(timezone.utc).isoformat()
-    execution_dir: Path = settings.storage_dir / domain / execution_id
-    screenshots_dir: Path = execution_dir / "screenshots"
-    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    object_prefix = f"executions/{domain}/{execution_id}/screenshots"
+    metadata_key = f"executions/{domain}/{execution_id}/metadata.json"
+    object_store = NeonObjectStorage(settings.database_url)
 
     record = ExecutionRecord(
         execution_id=execution_id,
         domain=domain,
         website_url=url,
         execution_timestamp=timestamp,
-        metadata_path=_to_portable_path(execution_dir / "metadata.json", settings.storage_dir),
+        metadata_path=metadata_key,
         status="running",
     )
-    create_execution(settings.database_path, record)
+    create_execution(settings.database_url, record)
 
     overall_timeout_s = max(10.0, (resolved.timeout_ms / 1000.0) * 3.0)
     if resolved.crawl_site:
@@ -661,8 +649,8 @@ async def capture_website(
                 _run_in_proactor_loop,
                 url,
                 resolved,
-                screenshots_dir,
-                settings.storage_dir,
+                object_prefix,
+                object_store,
                 settings.allow_private_urls,
                 overall_timeout_s,
             )
@@ -670,8 +658,8 @@ async def capture_website(
             result = await _capture_with_timeout(
                 url=url,
                 options=resolved,
-                screenshots_dir=screenshots_dir,
-                storage_dir=settings.storage_dir,
+                object_prefix=object_prefix,
+                object_store=object_store,
                 allow_private_urls=settings.allow_private_urls,
                 overall_timeout_s=overall_timeout_s,
             )
@@ -710,9 +698,9 @@ async def capture_website(
     finally:
         record.duration_seconds = round(time.perf_counter() - started, 2)
         with suppress(Exception):
-            _write_metadata_json(execution_dir, record)
+            _write_metadata_json(object_store, metadata_key, record)
 
-    update_execution(settings.database_path, record)
+    update_execution(settings.database_url, record)
     return record
 
 

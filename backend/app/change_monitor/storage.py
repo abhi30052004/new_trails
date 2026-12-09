@@ -1,4 +1,4 @@
-"""Isolated SQLite storage, configuration, and schemas for change monitoring."""
+"""Neon PostgreSQL persistence, object storage integration, and schemas for change monitoring."""
 
 from __future__ import annotations
 
@@ -6,16 +6,23 @@ import gzip
 import hashlib
 import json
 import os
-import shutil
-import sqlite3
+import threading
 import uuid
-from contextlib import closing
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+import psycopg
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.object_storage import (
+    NeonObjectStorage,
+    check_postgres_health,
+    get_connection,
+    normalize_object_key,
+    resolve_database_url,
+    run_with_db_retry,
+)
 from app.config import (
     DEFAULT_DOM_WAIT_MS,
     DEFAULT_NAVIGATION_TIMEOUT_MS,
@@ -24,10 +31,6 @@ from app.config import (
     sanitize_domain,
     validate_http_url,
 )
-
-BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-DEFAULT_MONITOR_STORAGE_DIR = BACKEND_DIR / "storage" / "change_monitor"
-DEFAULT_MONITOR_DB_PATH = DEFAULT_MONITOR_STORAGE_DIR / "monitor.db"
 
 IntervalPreset = Literal["15m", "1h", "1d", "custom"]
 CheckStatus = Literal["pending", "capturing", "comparing", "baseline_saved", "unchanged", "changed", "failed", "blocked"]
@@ -105,19 +108,28 @@ def compute_next_run_iso(interval_seconds: int, from_dt: datetime | None = None)
     return (base + timedelta(seconds=interval_seconds)).isoformat()
 
 
-class MonitorSettings(BaseModel):
-    """Local configuration for the isolated change monitoring package."""
+def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
 
-    storage_dir: Path = Field(
-        default_factory=lambda: Path(
-            os.getenv("CHANGE_MONITOR_STORAGE_DIR", str(DEFAULT_MONITOR_STORAGE_DIR))
-        )
-    )
-    database_path: Path = Field(
-        default_factory=lambda: Path(
-            os.getenv("CHANGE_MONITOR_DB_PATH", str(DEFAULT_MONITOR_DB_PATH))
-        )
-    )
+
+def _default_monitor_database_url() -> str | None:
+    raw = os.getenv("DATABASE_URL", "").strip() or os.getenv("NEON_DATABASE_URL", "").strip()
+    return raw or None
+
+
+class MonitorSettings(BaseModel):
+    """Configuration for the Neon-backed change monitoring package."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    database_url: str | None = Field(default_factory=_default_monitor_database_url)
     allow_private_urls: bool = Field(
         default_factory=lambda: os.getenv(
             "CHANGE_MONITOR_ALLOW_PRIVATE_URLS",
@@ -136,7 +148,11 @@ class MonitorSettings(BaseModel):
     default_page_init_wait_ms: int = Field(default=DEFAULT_PAGE_INIT_WAIT_MS, ge=0, le=15000)
     default_wait_after_load_ms: int = Field(default=1500, ge=0, le=30000)
     discovery_max_attempts: int = Field(default=2, ge=1, le=2)
-    max_concurrent_checks: int = Field(default=2, ge=1, le=10)
+    max_concurrent_checks: int = Field(
+        default_factory=lambda: _int_env("CHANGE_MONITOR_MAX_CONCURRENT_CHECKS", 2, minimum=1, maximum=10),
+        ge=1,
+        le=10,
+    )
     phash_threshold: int = Field(default=2, ge=0, le=64)
     ssim_threshold: float = Field(default=0.992, ge=0.0, le=1.0)
     min_region_area: int = Field(default=120, ge=1)
@@ -147,6 +163,13 @@ class MonitorSettings(BaseModel):
     layout_major_shift_ratio: float = Field(default=0.35, ge=0.05, le=1.0)
     enable_periodic_visual_check: bool = Field(default=True)
     visual_verify_every_n_checks: int = Field(default=5, ge=1, le=100)
+    shutdown_grace_seconds: float = Field(
+        default_factory=lambda: float(
+            _int_env("CHANGE_MONITOR_SHUTDOWN_GRACE_SECONDS", 10, minimum=1, maximum=120)
+        ),
+        ge=0.5,
+        le=120.0,
+    )
     severity_rules: dict[str, EventSeverity] = Field(default_factory=dict)
 
 
@@ -314,7 +337,7 @@ class SiteRegisterRequest(BaseModel):
     name: str | None = None
     sitemap_url: str | None = None
     crawl_depth: int = Field(default=3, ge=0, le=10)
-    max_pages: int = Field(default=25, ge=1, le=200)
+    max_pages: int = Field(default=25, ge=1, le=1000)
     monitor_interval_seconds: int = Field(default=40, ge=1)
     monitoring_scope: MonitoringScope = "same_domain"
     query_param_rules: dict[str, Any] = Field(
@@ -354,7 +377,7 @@ class SiteConfigUpdateRequest(BaseModel):
     name: str | None = None
     sitemap_url: str | None = None
     crawl_depth: int | None = Field(default=None, ge=0, le=10)
-    max_pages: int | None = Field(default=None, ge=1, le=200)
+    max_pages: int | None = Field(default=None, ge=1, le=1000)
     monitor_interval_seconds: int | None = Field(default=None, ge=1)
     monitoring_scope: MonitoringScope | None = None
     query_param_rules: dict[str, Any] | None = None
@@ -421,7 +444,7 @@ class SiteDiscoveryRequest(BaseModel):
 
     sitemap_url: str | None = None
     crawl_depth: int | None = Field(default=None, ge=0, le=10)
-    max_pages: int | None = Field(default=None, ge=1, le=200)
+    max_pages: int | None = Field(default=None, ge=1, le=1000)
     monitor_interval_seconds: int | None = Field(default=None, ge=1)
     monitoring_scope: MonitoringScope | None = None
     discover_api_endpoints: bool | None = None
@@ -601,7 +624,7 @@ class ScanStartRequest(BaseModel):
     """Request payload to start a scan-based website monitoring run."""
 
     url: str
-    max_pages: int = Field(default=10, ge=1, le=200)
+    max_pages: int = Field(default=10, ge=1, le=1000)
     crawl_depth: int | None = Field(default=None, ge=0, le=10)
     sitemap_url: str | None = None
     monitoring_scope: MonitoringScope | None = None
@@ -788,7 +811,7 @@ CREATE TABLE IF NOT EXISTS monitor_checks (
     check_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL,
     checked_at TEXT NOT NULL,
-    duration_seconds REAL NOT NULL,
+    duration_seconds DOUBLE PRECISION NOT NULL,
     status TEXT NOT NULL,
     baseline_version_number INTEGER,
     new_version_number INTEGER,
@@ -799,8 +822,8 @@ CREATE TABLE IF NOT EXISTS monitor_checks (
     dom_structure_hash TEXT,
     screenshot_phash TEXT,
     tier1_decision TEXT,
-    ssim_score REAL,
-    visual_diff_ratio REAL,
+    ssim_score DOUBLE PRECISION,
+    visual_diff_ratio DOUBLE PRECISION,
     change_classifications TEXT NOT NULL,
     changed_regions TEXT NOT NULL,
     semantic_changes TEXT NOT NULL,
@@ -966,7 +989,7 @@ CREATE TABLE IF NOT EXISTS change_evidence (
     viewport_height INTEGER NOT NULL DEFAULT 900,
     page_url TEXT NOT NULL,
     final_url TEXT NOT NULL,
-    difference_percentage REAL,
+    difference_percentage DOUBLE PRECISION,
     changed_regions_json TEXT NOT NULL,
     difference_summary_json TEXT NOT NULL,
     captured_at TEXT NOT NULL,
@@ -990,8 +1013,6 @@ CREATE INDEX IF NOT EXISTS idx_change_evidence_page
     ON change_evidence(page_id, captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_change_evidence_site
     ON change_evidence(site_id);
-CREATE INDEX IF NOT EXISTS idx_page_snapshots_site
-    ON page_snapshots(site_id);
 
 CREATE TABLE IF NOT EXISTS scan_runs (
     scan_id TEXT PRIMARY KEY,
@@ -1093,8 +1114,12 @@ CREATE INDEX IF NOT EXISTS idx_scan_page_results_scan
 """
 
 
-def _parse_json(raw: str | None, default: Any) -> Any:
-    if not raw:
+def _parse_json(raw: Any, default: Any) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not isinstance(raw, str) or not raw:
         return default
     try:
         return json.loads(raw)
@@ -1102,148 +1127,268 @@ def _parse_json(raw: str | None, default: Any) -> Any:
         return default
 
 
+_MONITOR_SCHEMA_LOCK = threading.Lock()
+_MONITOR_SCHEMA_INITIALIZED: set[str] = set()
+_T = TypeVar("_T")
+
+
 class MonitorStorage:
-    """Isolated SQLite + gzipped DOM + PNG artifact manager for website change monitoring."""
+    """Neon PostgreSQL + BYTEA object store manager for website change monitoring."""
 
     def __init__(self, settings: MonitorSettings | None = None) -> None:
         self.settings = settings or MonitorSettings()
+        self.object_store = NeonObjectStorage(self.settings.database_url)
 
-    def _connect(self) -> sqlite3.Connection:
-        self.settings.database_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.settings.database_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+    def _db_url(self) -> str:
+        return resolve_database_url(self.settings.database_url)
+
+    def _connect(self):
+        return get_connection(self._db_url())
+
+    def _run_tx(self, fn: Callable[[psycopg.Connection[dict[str, Any]]], _T]) -> _T:
+        """Execute a transactional DB callback with automatic retry on closed/stale Neon connections."""
+        def _op() -> _T:
+            with self._connect() as conn:
+                return fn(conn)
+
+        return run_with_db_retry(_op)
+
+    def check_health(self) -> bool:
+        """Verify live Neon PostgreSQL connectivity and monitoring schema."""
+        try:
+            self.init_db()
+            return check_postgres_health(self._db_url())
+        except Exception:
+            return False
 
     def init_db(self) -> None:
-        """Create isolated monitoring tables, apply safe migrations, and enable WAL mode."""
-        self.settings.storage_dir.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn, conn:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.executescript(CREATE_MONITOR_TABLES_SQL)
-            snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(page_snapshots)").fetchall()}
-            if "screenshot_path" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN screenshot_path TEXT;")
-            if "resources_hash" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN resources_hash TEXT NOT NULL DEFAULT '';")
-            if "visual_hash" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN visual_hash TEXT NOT NULL DEFAULT '';")
-            if "resources_json" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}';")
-            if "api_hash" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN api_hash TEXT NOT NULL DEFAULT '';")
-            if "api_data_json" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN api_data_json TEXT NOT NULL DEFAULT '[]';")
-            if "is_active_baseline" not in snap_cols:
-                conn.execute("ALTER TABLE page_snapshots ADD COLUMN is_active_baseline INTEGER NOT NULL DEFAULT 0;")
-            target_cols = {r["name"] for r in conn.execute("PRAGMA table_info(monitor_targets)").fetchall()}
-            if "active_baseline_version" not in target_cols:
-                conn.execute("ALTER TABLE monitor_targets ADD COLUMN active_baseline_version INTEGER;")
-            if "priority" not in target_cols:
-                conn.execute("ALTER TABLE monitor_targets ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';")
-            site_cols = {r["name"] for r in conn.execute("PRAGMA table_info(registered_sites)").fetchall()}
-            for col_name, col_ddl in (
-                ("sitemap_url", "TEXT"),
-                ("crawl_depth", "INTEGER NOT NULL DEFAULT 3"),
-                ("monitoring_scope", "TEXT NOT NULL DEFAULT 'same_domain'"),
-                ("query_param_rules_json", 'TEXT NOT NULL DEFAULT \'{"mode":"default","params":[]}\''),
-                ("discover_api_endpoints", "INTEGER NOT NULL DEFAULT 0"),
-                ("auth_config_json", "TEXT"),
-                ("api_endpoints_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ):
-                if col_name not in site_cols:
-                    conn.execute(f"ALTER TABLE registered_sites ADD COLUMN {col_name} {col_ddl};")
+        """Create monitoring tables, object store table, safe column migrations, and indexes in Neon."""
+        db_url = self._db_url()
+        if db_url in _MONITOR_SCHEMA_INITIALIZED:
+            return
+        with _MONITOR_SCHEMA_LOCK:
+            if db_url in _MONITOR_SCHEMA_INITIALIZED:
+                return
 
-            dp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(discovered_pages)").fetchall()}
-            for col_name, col_ddl in (
-                ("priority", "TEXT NOT NULL DEFAULT 'medium'"),
-                ("original_url", "TEXT NOT NULL DEFAULT ''"),
-                ("canonical_url", "TEXT"),
-                ("page_category", "TEXT NOT NULL DEFAULT 'Other / Unknown'"),
-                ("discovery_source", "TEXT NOT NULL DEFAULT 'internal_link'"),
-                ("monitoring_status", "TEXT NOT NULL DEFAULT 'discovered'"),
-                ("last_successful_scan_at", "TEXT"),
-                ("last_scan_error", "TEXT"),
-            ):
-                if col_name not in dp_cols:
-                    conn.execute(f"ALTER TABLE discovered_pages ADD COLUMN {col_name} {col_ddl};")
-            event_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_events)").fetchall()}
-            if "evidence_status" not in event_cols:
-                conn.execute("ALTER TABLE change_events ADD COLUMN evidence_status TEXT NOT NULL DEFAULT 'none';")
-            if "evidence_id" not in event_cols:
-                conn.execute("ALTER TABLE change_events ADD COLUMN evidence_id TEXT;")
-            ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(change_evidence)").fetchall()}
-            if "evidence_policy" not in ev_cols:
-                conn.execute("ALTER TABLE change_evidence ADD COLUMN evidence_policy TEXT NOT NULL DEFAULT 'full';")
-            if "screenshot_generation_status" not in ev_cols:
-                conn.execute("ALTER TABLE change_evidence ADD COLUMN screenshot_generation_status TEXT NOT NULL DEFAULT 'full_before_after_diff';")
-            check_cols = {r["name"] for r in conn.execute("PRAGMA table_info(monitor_checks)").fetchall()}
-            for col_name, col_ddl in (
-                ("execution_status", "TEXT NOT NULL DEFAULT 'UNCHANGED'"),
-                ("started_at", "TEXT"),
-                ("completed_at", "TEXT"),
-                ("capture_status", "TEXT NOT NULL DEFAULT 'completed'"),
-                ("comparison_status", "TEXT NOT NULL DEFAULT 'completed'"),
-                ("screenshot_generation_status", "TEXT NOT NULL DEFAULT 'not_run'"),
-                ("baseline_snapshot_id", "TEXT"),
-                ("new_snapshot_id", "TEXT"),
-                ("change_categories", "TEXT NOT NULL DEFAULT '[]'"),
-            ):
-                if col_name not in check_cols:
-                    conn.execute(f"ALTER TABLE monitor_checks ADD COLUMN {col_name} {col_ddl};")
-            scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_runs)").fetchall()}
-            for col_name, col_ddl in (
-                ("target_id", "TEXT"),
-                ("scan_status", "TEXT NOT NULL DEFAULT 'running'"),
-                ("is_baseline", "INTEGER NOT NULL DEFAULT 0"),
-                ("previous_scan_id", "TEXT"),
-                ("previous_scan_number", "INTEGER"),
-                ("baseline_scan_id", "TEXT"),
-                ("change_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("previous_captured_at", "TEXT"),
-                ("current_captured_at", "TEXT"),
-            ):
-                if col_name not in scan_cols:
-                    conn.execute(f"ALTER TABLE scan_runs ADD COLUMN {col_name} {col_ddl};")
-            scan_page_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_page_results)").fetchall()}
-            for col_name, col_ddl in (
-                ("severity", "TEXT"),
-                ("previous_captured_at", "TEXT"),
-                ("current_captured_at", "TEXT"),
-                ("comparison_label", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in scan_page_cols:
-                    conn.execute(f"ALTER TABLE scan_page_results ADD COLUMN {col_name} {col_ddl};")
-
-            # Create indexes that depend on migrated columns only after ALTER TABLE statements finish.
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_discovered_pages_category_status "
-                "ON discovered_pages(site_id, page_category, monitoring_status);"
+            required_tables = (
+                "monitor_targets",
+                "monitor_versions",
+                "monitor_checks",
+                "registered_sites",
+                "discovered_pages",
+                "page_snapshots",
+                "change_events",
+                "change_evidence",
+                "scan_runs",
+                "scan_queue",
+                "scan_page_results",
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scan_runs_site_number "
-                "ON scan_runs(site_id, scan_number DESC);"
+            column_migrations: tuple[tuple[str, str, str], ...] = (
+                ("page_snapshots", "screenshot_path", "TEXT"),
+                ("page_snapshots", "resources_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("page_snapshots", "visual_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("page_snapshots", "resources_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("page_snapshots", "api_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("page_snapshots", "api_data_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("page_snapshots", "is_active_baseline", "INTEGER NOT NULL DEFAULT 0"),
+                ("monitor_targets", "active_baseline_version", "INTEGER"),
+                ("monitor_targets", "priority", "TEXT NOT NULL DEFAULT 'medium'"),
+                ("registered_sites", "sitemap_url", "TEXT"),
+                ("registered_sites", "crawl_depth", "INTEGER NOT NULL DEFAULT 3"),
+                ("registered_sites", "monitoring_scope", "TEXT NOT NULL DEFAULT 'same_domain'"),
+                (
+                    "registered_sites",
+                    "query_param_rules_json",
+                    """TEXT NOT NULL DEFAULT '{"mode":"default","params":[]}'""",
+                ),
+                ("registered_sites", "discover_api_endpoints", "INTEGER NOT NULL DEFAULT 0"),
+                ("registered_sites", "auth_config_json", "TEXT"),
+                ("registered_sites", "api_endpoints_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("discovered_pages", "priority", "TEXT NOT NULL DEFAULT 'medium'"),
+                ("discovered_pages", "original_url", "TEXT NOT NULL DEFAULT ''"),
+                ("discovered_pages", "canonical_url", "TEXT"),
+                ("discovered_pages", "page_category", "TEXT NOT NULL DEFAULT 'Other / Unknown'"),
+                ("discovered_pages", "discovery_source", "TEXT NOT NULL DEFAULT 'internal_link'"),
+                ("discovered_pages", "monitoring_status", "TEXT NOT NULL DEFAULT 'discovered'"),
+                ("discovered_pages", "last_successful_scan_at", "TEXT"),
+                ("discovered_pages", "last_scan_error", "TEXT"),
+                ("change_events", "evidence_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("change_events", "evidence_id", "TEXT"),
+                ("change_evidence", "evidence_policy", "TEXT NOT NULL DEFAULT 'full'"),
+                (
+                    "change_evidence",
+                    "screenshot_generation_status",
+                    "TEXT NOT NULL DEFAULT 'full_before_after_diff'",
+                ),
+                ("monitor_checks", "execution_status", "TEXT NOT NULL DEFAULT 'UNCHANGED'"),
+                ("monitor_checks", "started_at", "TEXT"),
+                ("monitor_checks", "completed_at", "TEXT"),
+                ("monitor_checks", "capture_status", "TEXT NOT NULL DEFAULT 'completed'"),
+                ("monitor_checks", "comparison_status", "TEXT NOT NULL DEFAULT 'completed'"),
+                ("monitor_checks", "screenshot_generation_status", "TEXT NOT NULL DEFAULT 'not_run'"),
+                ("monitor_checks", "baseline_snapshot_id", "TEXT"),
+                ("monitor_checks", "new_snapshot_id", "TEXT"),
+                ("monitor_checks", "change_categories", "TEXT NOT NULL DEFAULT '[]'"),
+                ("scan_runs", "target_id", "TEXT"),
+                ("scan_runs", "scan_status", "TEXT NOT NULL DEFAULT 'running'"),
+                ("scan_runs", "is_baseline", "INTEGER NOT NULL DEFAULT 0"),
+                ("scan_runs", "previous_scan_id", "TEXT"),
+                ("scan_runs", "previous_scan_number", "INTEGER"),
+                ("scan_runs", "baseline_scan_id", "TEXT"),
+                ("scan_runs", "change_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("scan_runs", "previous_captured_at", "TEXT"),
+                ("scan_runs", "current_captured_at", "TEXT"),
+                ("scan_page_results", "severity", "TEXT"),
+                ("scan_page_results", "previous_captured_at", "TEXT"),
+                ("scan_page_results", "current_captured_at", "TEXT"),
+                ("scan_page_results", "comparison_label", "TEXT NOT NULL DEFAULT ''"),
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scan_runs_status "
-                "ON scan_runs(status, started_at DESC);"
+            post_migration_indexes: tuple[tuple[str, str], ...] = (
+                (
+                    "idx_discovered_pages_category_status",
+                    "CREATE INDEX IF NOT EXISTS idx_discovered_pages_category_status "
+                    "ON discovered_pages(site_id, page_category, monitoring_status);",
+                ),
+                (
+                    "idx_scan_runs_site_number",
+                    "CREATE INDEX IF NOT EXISTS idx_scan_runs_site_number "
+                    "ON scan_runs(site_id, scan_number DESC);",
+                ),
+                (
+                    "idx_scan_runs_status",
+                    "CREATE INDEX IF NOT EXISTS idx_scan_runs_status "
+                    "ON scan_runs(status, started_at DESC);",
+                ),
+                (
+                    "idx_discovered_pages_target",
+                    "CREATE INDEX IF NOT EXISTS idx_discovered_pages_target "
+                    "ON discovered_pages(monitor_target_id);",
+                ),
+                (
+                    "idx_page_snapshots_target_active",
+                    "CREATE INDEX IF NOT EXISTS idx_page_snapshots_target_active "
+                    "ON page_snapshots(target_id, is_active_baseline, version_number DESC);",
+                ),
+                (
+                    "idx_scan_runs_url_status",
+                    "CREATE INDEX IF NOT EXISTS idx_scan_runs_url_status "
+                    "ON scan_runs(url, status, scan_number DESC);",
+                ),
+                (
+                    "idx_monitor_targets_due",
+                    "CREATE INDEX IF NOT EXISTS idx_monitor_targets_due "
+                    "ON monitor_targets(enabled, next_run_at);",
+                ),
             )
 
-    def _to_portable_path(self, path: Path) -> str:
-        try:
-            return path.relative_to(self.settings.storage_dir).as_posix()
-        except ValueError:
-            return path.as_posix()
+            def _ensure() -> None:
+                with self._connect() as conn:
+                    col_rows = conn.execute(
+                        """
+                        SELECT table_name, column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = ANY(%s)
+                        """,
+                        (list(required_tables),),
+                    ).fetchall()
+                    existing_tables = {str(r["table_name"]) for r in col_rows}
+                    existing_cols = {(str(r["table_name"]), str(r["column_name"])) for r in col_rows}
 
-    def resolve_artifact_path(self, stored_path: str) -> Path:
-        """Resolve a stored artifact path safely inside storage_dir."""
-        candidate = Path(stored_path)
-        if candidate.is_absolute():
-            return candidate
-        return (self.settings.storage_dir / candidate).resolve()
+                    if not set(required_tables).issubset(existing_tables):
+                        for stmt in CREATE_MONITOR_TABLES_SQL.strip().split(";"):
+                            s = stmt.strip()
+                            if s:
+                                conn.execute(s)
+                        col_rows = conn.execute(
+                            """
+                            SELECT table_name, column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = ANY(%s)
+                            """,
+                            (list(required_tables),),
+                        ).fetchall()
+                        existing_cols = {
+                            (str(r["table_name"]), str(r["column_name"])) for r in col_rows
+                        }
 
-    def _row_to_target(self, row: sqlite3.Row) -> MonitorTarget:
+                    self.object_store.init_schema(conn)
+
+                    for tbl, col, ddl in column_migrations:
+                        if (tbl, col) not in existing_cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {ddl};")
+
+                    idx_names = [name for name, _ in post_migration_indexes]
+                    existing_idx_rows = conn.execute(
+                        """
+                        SELECT indexname
+                        FROM pg_indexes
+                        WHERE schemaname = 'public' AND indexname = ANY(%s)
+                        """,
+                        (idx_names,),
+                    ).fetchall()
+                    existing_idx = {str(r["indexname"]) for r in existing_idx_rows}
+                    for idx_name, idx_sql in post_migration_indexes:
+                        if idx_name not in existing_idx:
+                            conn.execute(idx_sql)
+
+            run_with_db_retry(_ensure)
+            _MONITOR_SCHEMA_INITIALIZED.add(db_url)
+
+    def load_artifact_bytes(self, stored_key: str) -> bytes | None:
+        """Load stored binary object bytes from Neon object storage."""
+        return self.object_store.get_bytes(stored_key)
+
+    def delete_target(self, target_id: str) -> bool:
+        """Delete a monitor target row (cascading versions/checks) and its Neon stored objects."""
+        self.init_db()
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> bool:
+            cur = conn.execute(
+                "DELETE FROM monitor_targets WHERE target_id = %s",
+                (target_id,),
+            )
+            deleted = int(cur.rowcount or 0) > 0
+            if not deleted:
+                return False
+            self.object_store.delete_prefix(f"targets/{target_id}", conn=conn)
+            return True
+
+        return self._run_tx(_op)
+
+    def get_version_with_changes(
+        self,
+        version_id: str,
+    ) -> tuple[MonitorVersionRecord | None, list[SemanticChange]]:
+        """Fetch a stored version by version_id and any linked semantic changes from monitor_checks."""
+        self.init_db()
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[MonitorVersionRecord | None, list[SemanticChange]]:
+            row = conn.execute(
+                "SELECT * FROM monitor_versions WHERE version_id = %s",
+                (version_id,),
+            ).fetchone()
+            if row is None:
+                return None, []
+            version = self._row_to_version(row)
+            check_row = conn.execute(
+                """
+                SELECT * FROM monitor_checks
+                WHERE target_id = %s AND new_version_number = %s
+                ORDER BY checked_at DESC
+                LIMIT 1
+                """,
+                (version.target_id, version.version_number),
+            ).fetchone()
+            semantic_changes = (
+                self._row_to_check(check_row).semantic_changes
+                if check_row is not None
+                else []
+            )
+            return version, semantic_changes
+
+        return self._run_tx(_op)
+
+    def _row_to_target(self, row: Mapping[str, Any]) -> MonitorTarget:
         keys = row.keys()
         allow_priv = row["allow_private_urls"]
         return MonitorTarget(
@@ -1276,7 +1421,7 @@ class MonitorStorage:
             updated_at=row["updated_at"],
         )
 
-    def _row_to_version(self, row: sqlite3.Row) -> MonitorVersionRecord:
+    def _row_to_version(self, row: Mapping[str, Any]) -> MonitorVersionRecord:
         regions_raw = _parse_json(row["changed_regions"], [])
         return MonitorVersionRecord(
             version_id=row["version_id"],
@@ -1302,6 +1447,7 @@ class MonitorStorage:
             is_baseline=bool(row["is_baseline"]),
         )
 
+    @staticmethod
     def _infer_execution_status(status: str) -> ExecutionLifecycleStatus:
         mapping: dict[str, ExecutionLifecycleStatus] = {
             "pending": "PENDING",
@@ -1315,7 +1461,7 @@ class MonitorStorage:
         }
         return mapping.get(status, "UNCHANGED")
 
-    def _row_to_check(self, row: sqlite3.Row) -> MonitorCheckRecord:
+    def _row_to_check(self, row: Mapping[str, Any]) -> MonitorCheckRecord:
         keys = row.keys()
         fps: FingerprintSet | None = None
         if row["dom_content_hash"] and row["dom_structure_hash"] and row["screenshot_phash"]:
@@ -1383,9 +1529,18 @@ class MonitorStorage:
         name = (config.name or domain).strip() or domain
         allow_priv_db = None if config.allow_private_urls is None else int(config.allow_private_urls)
 
-        existing = self.get_target(target_id)
+        existing_row: dict[str, Any] | None = None
         initial_next_run = config.initial_next_run_at or now
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"target:{target_id}",),
+            )
+            existing = conn.execute(
+                "SELECT 1 FROM monitor_targets WHERE target_id = %s",
+                (target_id,),
+            ).fetchone()
             if existing is None:
                 conn.execute(
                     """
@@ -1395,7 +1550,7 @@ class MonitorStorage:
                         disable_animations, scroll_to_load, confirm_noise, noise_confirm_delay_ms,
                         allow_private_urls, priority, enabled, latest_version, last_checked_at, next_run_at,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, NULL, %s, %s, %s)
                     """,
                     (
                         target_id,
@@ -1424,11 +1579,11 @@ class MonitorStorage:
                 conn.execute(
                     """
                     UPDATE monitor_targets
-                    SET url = ?, domain = ?, name = ?, interval_preset = ?, interval_seconds = ?,
-                        viewport_width = ?, viewport_height = ?, timeout_ms = ?, wait_after_load_ms = ?,
-                        disable_animations = ?, scroll_to_load = ?, confirm_noise = ?,
-                        noise_confirm_delay_ms = ?, allow_private_urls = ?, priority = ?, enabled = ?, updated_at = ?
-                    WHERE target_id = ?
+                    SET url = %s, domain = %s, name = %s, interval_preset = %s, interval_seconds = %s,
+                        viewport_width = %s, viewport_height = %s, timeout_ms = %s, wait_after_load_ms = %s,
+                        disable_animations = %s, scroll_to_load = %s, confirm_noise = %s,
+                        noise_confirm_delay_ms = %s, allow_private_urls = %s, priority = %s, enabled = %s, updated_at = %s
+                    WHERE target_id = %s
                     """,
                     (
                         validated_url,
@@ -1451,19 +1606,27 @@ class MonitorStorage:
                         target_id,
                     ),
                 )
+            stored_row = conn.execute(
+                "SELECT * FROM monitor_targets WHERE target_id = %s",
+                (target_id,),
+            ).fetchone()
+            assert stored_row is not None
+            return stored_row
 
-        stored = self.get_target(target_id)
-        assert stored is not None
-        return stored
+        existing_row = self._run_tx(_op)
+        return self._row_to_target(existing_row)
 
     def get_target(self, target_id: str) -> MonitorTarget | None:
         """Fetch a single monitored target by ID."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM monitor_targets WHERE target_id = ?",
-                (target_id,),
-            ).fetchone()
+        def _query() -> dict[str, Any] | None:
+            with self._connect() as conn:
+                return conn.execute(
+                    "SELECT * FROM monitor_targets WHERE target_id = %s",
+                    (target_id,),
+                ).fetchone()
+
+        row = run_with_db_retry(_query)
         return self._row_to_target(row) if row is not None else None
 
     def list_targets(self, *, enabled_only: bool = False) -> list[MonitorTarget]:
@@ -1473,25 +1636,31 @@ class MonitorStorage:
         if enabled_only:
             sql += " WHERE enabled = 1"
         sql += " ORDER BY created_at DESC"
-        with closing(self._connect()) as conn:
-            rows = conn.execute(sql).fetchall()
+        def _query() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                return conn.execute(sql).fetchall()
+
+        rows = run_with_db_retry(_query)
         return [self._row_to_target(row) for row in rows]
 
     def list_due_targets(self, now_iso: str | None = None) -> list[MonitorTarget]:
         """List enabled targets whose next_run_at is unset or due at or before now_iso."""
         self.init_db()
         cutoff = now_iso or utc_now_iso()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM monitor_targets
-                WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
-                ORDER BY
-                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
-                    COALESCE(next_run_at, created_at) ASC
-                """,
-                (cutoff,),
-            ).fetchall()
+        def _query() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                return conn.execute(
+                    """
+                    SELECT * FROM monitor_targets
+                    WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= %s)
+                    ORDER BY
+                        CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                        COALESCE(next_run_at, created_at) ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+
+        rows = run_with_db_retry(_query)
         return [self._row_to_target(row) for row in rows]
 
     def update_target_schedule(
@@ -1503,29 +1672,31 @@ class MonitorStorage:
     ) -> None:
         """Update last_checked_at and next_run_at after a check finishes."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
+        self._run_tx(
+            lambda conn: conn.execute(
                 """
                 UPDATE monitor_targets
-                SET last_checked_at = ?, next_run_at = ?, updated_at = ?
-                WHERE target_id = ?
+                SET last_checked_at = %s, next_run_at = %s, updated_at = %s
+                WHERE target_id = %s
                 """,
                 (checked_at, next_run_at, utc_now_iso(), target_id),
             )
+        )
 
     def get_latest_version(self, target_id: str) -> MonitorVersionRecord | None:
         """Return the latest successful stored version for a target."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+        row = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM monitor_versions
-                WHERE target_id = ?
+                WHERE target_id = %s
                 ORDER BY version_number DESC
                 LIMIT 1
                 """,
                 (target_id,),
             ).fetchone()
+        )
         return self._row_to_version(row) if row is not None else None
 
     def get_active_baseline_version(self, target_id: str) -> MonitorVersionRecord | None:
@@ -1540,29 +1711,31 @@ class MonitorStorage:
     def get_version(self, target_id: str, version_number: int) -> MonitorVersionRecord | None:
         """Fetch a specific version number for a target."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+        row = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM monitor_versions
-                WHERE target_id = ? AND version_number = ?
+                WHERE target_id = %s AND version_number = %s
                 """,
                 (target_id, version_number),
             ).fetchone()
+        )
         return self._row_to_version(row) if row is not None else None
 
     def list_versions(self, target_id: str, limit: int = 50) -> list[MonitorVersionRecord]:
         """List versions for a target ordered newest first."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM monitor_versions
-                WHERE target_id = ?
+                WHERE target_id = %s
                 ORDER BY version_number DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (target_id, limit),
             ).fetchall()
+        )
         return [self._row_to_version(row) for row in rows]
 
     def save_version(
@@ -1585,50 +1758,67 @@ class MonitorStorage:
     ) -> tuple[MonitorVersionRecord, bool]:
         """Save a new website version (baseline or meaningful change) without duplicating identical versions."""
         self.init_db()
-        latest = self.get_latest_version(target_id)
-        active = self.get_active_baseline_version(target_id)
-        if (
-            not force
-            and active is not None
-            and active.fingerprints.dom_content_hash == fingerprints.dom_content_hash
-            and active.fingerprints.dom_structure_hash == fingerprints.dom_structure_hash
-            and active.fingerprints.screenshot_phash == fingerprints.screenshot_phash
-            and not (change_classifications or [])
-            and not (changed_regions or [])
-        ):
-            return active, False
-
-        next_version = 1 if latest is None else latest.version_number + 1
-        version_id = str(uuid.uuid4())
-        is_baseline = latest is None
-
-        version_dir = (
-            self.settings.storage_dir
-            / "targets"
-            / target_id
-            / "versions"
-            / f"v{next_version:04d}"
-        )
-        version_dir.mkdir(parents=True, exist_ok=True)
-
-        dom_file = version_dir / "dom_snapshot.json.gz"
         compressed_dom = gzip.compress(
             json.dumps(normalized_dom_payload, ensure_ascii=False, separators=(",", ":")).encode(
                 "utf-8"
             )
         )
-        dom_file.write_bytes(compressed_dom)
-
-        screenshot_file = version_dir / "screenshot.png"
-        screenshot_file.write_bytes(screenshot_bytes)
-
-        dom_rel = self._to_portable_path(dom_file)
-        shot_rel = self._to_portable_path(screenshot_file)
         classifications = change_classifications or []
         regions = changed_regions or []
         summary = change_summary or {}
 
-        with closing(self._connect()) as conn, conn:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[MonitorVersionRecord, bool]:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"version:{target_id}",),
+            )
+            latest_row = conn.execute(
+                """
+                SELECT * FROM monitor_versions
+                WHERE target_id = %s
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (target_id,),
+            ).fetchone()
+            latest = self._row_to_version(latest_row) if latest_row is not None else None
+
+            target_row = conn.execute(
+                "SELECT active_baseline_version FROM monitor_targets WHERE target_id = %s",
+                (target_id,),
+            ).fetchone()
+            active: MonitorVersionRecord | None = latest
+            if target_row is not None and target_row["active_baseline_version"] is not None:
+                explicit_row = conn.execute(
+                    "SELECT * FROM monitor_versions WHERE target_id = %s AND version_number = %s",
+                    (target_id, int(target_row["active_baseline_version"])),
+                ).fetchone()
+                if explicit_row is not None:
+                    active = self._row_to_version(explicit_row)
+
+            if (
+                not force
+                and active is not None
+                and active.fingerprints.dom_content_hash == fingerprints.dom_content_hash
+                and active.fingerprints.dom_structure_hash == fingerprints.dom_structure_hash
+                and active.fingerprints.screenshot_phash == fingerprints.screenshot_phash
+                and not classifications
+                and not regions
+            ):
+                return active, False
+
+            next_version = 1 if latest is None else latest.version_number + 1
+            version_id = str(uuid.uuid4())
+            is_baseline = latest is None
+
+            dom_rel = f"targets/{target_id}/versions/v{next_version:04d}/dom_snapshot.json.gz"
+            shot_rel = f"targets/{target_id}/versions/v{next_version:04d}/screenshot.png"
+            self.object_store.put_bytes(
+                dom_rel, compressed_dom, content_type="application/gzip", conn=conn
+            )
+            self.object_store.put_bytes(
+                shot_rel, screenshot_bytes, content_type="image/png", conn=conn
+            )
             conn.execute(
                 """
                 INSERT INTO monitor_versions (
@@ -1636,7 +1826,7 @@ class MonitorStorage:
                     captured_at, dom_content_hash, dom_structure_hash, screenshot_phash,
                     dom_snapshot_path, screenshot_path, screenshot_width, screenshot_height,
                     change_classifications, changed_regions, change_summary, status, is_baseline
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'completed', %s)
                 """,
                 (
                     version_id,
@@ -1662,33 +1852,41 @@ class MonitorStorage:
             conn.execute(
                 """
                 UPDATE monitor_targets
-                SET latest_version = ?, active_baseline_version = ?, updated_at = ?
-                WHERE target_id = ?
+                SET latest_version = %s, active_baseline_version = %s, updated_at = %s
+                WHERE target_id = %s
                 """,
                 (next_version, next_version, utc_now_iso(), target_id),
             )
+            saved_row = conn.execute(
+                "SELECT * FROM monitor_versions WHERE version_id = %s",
+                (version_id,),
+            ).fetchone()
+            assert saved_row is not None
+            return self._row_to_version(saved_row), True
 
-        saved = self.get_version(target_id, next_version)
-        assert saved is not None
-        return saved, True
+        return self._run_tx(_op)
 
     def load_dom_snapshot(self, version: MonitorVersionRecord) -> dict[str, Any]:
         """Decompress and parse the stored normalized DOM snapshot for a version."""
-        path = self.resolve_artifact_path(version.dom_snapshot_path)
-        raw = gzip.decompress(path.read_bytes()).decode("utf-8")
+        raw_bytes = self.object_store.get_bytes(version.dom_snapshot_path)
+        if raw_bytes is None:
+            raise FileNotFoundError(f"DOM snapshot object '{version.dom_snapshot_path}' not found in Neon.")
+        raw = gzip.decompress(raw_bytes).decode("utf-8")
         data = json.loads(raw)
         return data if isinstance(data, dict) else {}
 
     def load_screenshot_bytes(self, version: MonitorVersionRecord) -> bytes:
         """Read the PNG screenshot bytes for a stored version."""
-        path = self.resolve_artifact_path(version.screenshot_path)
-        return path.read_bytes()
+        raw_bytes = self.object_store.get_bytes(version.screenshot_path)
+        if raw_bytes is None:
+            raise FileNotFoundError(f"Screenshot object '{version.screenshot_path}' not found in Neon.")
+        return raw_bytes
 
     def record_check(self, check: MonitorCheckRecord) -> MonitorCheckRecord:
         """Persist or update a check execution record without modifying website version history."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
+        self._run_tx(
+            lambda conn: conn.execute(
                 """
                 INSERT INTO monitor_checks (
                     check_id, target_id, checked_at, duration_seconds, status,
@@ -1699,7 +1897,7 @@ class MonitorStorage:
                     execution_status, started_at, completed_at, capture_status,
                     comparison_status, screenshot_generation_status,
                     baseline_snapshot_id, new_snapshot_id, change_categories
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(check_id) DO UPDATE SET
                     checked_at = excluded.checked_at,
                     duration_seconds = excluded.duration_seconds,
@@ -1764,30 +1962,33 @@ class MonitorStorage:
                     json.dumps(check.change_categories),
                 ),
             )
+        )
         return check
 
     def list_checks(self, target_id: str, limit: int = 50) -> list[MonitorCheckRecord]:
         """List check execution metadata for a target ordered newest first."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM monitor_checks
-                WHERE target_id = ?
+                WHERE target_id = %s
                 ORDER BY checked_at DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (target_id, limit),
             ).fetchall()
+        )
         return [self._row_to_check(row) for row in rows]
 
     def get_target_by_url(self, url: str) -> MonitorTarget | None:
         """Find an existing monitoring target matching an exact or normalized URL."""
         self.init_db()
         normalized = normalize_http_url(url)
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> MonitorTarget | None:
             row = conn.execute(
-                "SELECT * FROM monitor_targets WHERE url = ? LIMIT 1",
+                "SELECT * FROM monitor_targets WHERE url = %s LIMIT 1",
                 (normalized or url,),
             ).fetchone()
             if row is not None:
@@ -1796,9 +1997,11 @@ class MonitorStorage:
                 for candidate in conn.execute("SELECT * FROM monitor_targets").fetchall():
                     if normalize_http_url(candidate["url"]) == normalized:
                         return self._row_to_target(candidate)
-        return None
+            return None
 
-    def _get_site_counts(self, conn: sqlite3.Connection, site_id: str) -> tuple[int, int, int]:
+        return self._run_tx(_op)
+
+    def _get_site_counts(self, conn: psycopg.Connection[dict[str, Any]], site_id: str) -> tuple[int, int, int]:
         row = conn.execute(
             """
             SELECT
@@ -1806,7 +2009,7 @@ class MonitorStorage:
                 SUM(CASE WHEN discovery_status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
                 SUM(CASE WHEN monitor_target_id IS NOT NULL THEN 1 ELSE 0 END) AS monitored_count
             FROM discovered_pages
-            WHERE site_id = ?
+            WHERE site_id = %s
             """,
             (site_id,),
         ).fetchone()
@@ -1820,7 +2023,7 @@ class MonitorStorage:
 
     def _row_to_site(
         self,
-        row: sqlite3.Row,
+        row: Mapping[str, Any],
         counts: tuple[int, int, int] = (0, 0, 0),
     ) -> RegisteredSite:
         keys = row.keys()
@@ -1862,7 +2065,7 @@ class MonitorStorage:
             updated_at=row["updated_at"],
         )
 
-    def _row_to_discovered_page(self, row: sqlite3.Row) -> DiscoveredPageRecord:
+    def _row_to_discovered_page(self, row: Mapping[str, Any]) -> DiscoveredPageRecord:
         keys = row.keys()
         return DiscoveredPageRecord(
             page_id=row["page_id"],
@@ -1929,43 +2132,45 @@ class MonitorStorage:
         qrules_json = json.dumps(request.query_param_rules or {"mode": "default", "params": []})
         auth_json = json.dumps(request.auth_config) if request.auth_config else None
 
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> None:
+            existing = conn.execute(
+                "SELECT site_id FROM registered_sites WHERE base_url = %s",
+                (base_url,),
+            ).fetchone()
+            if existing is not None:
+                raise DuplicateSiteError(f"Website '{base_url}' is already registered.")
+            conn.execute(
+                """
+                INSERT INTO registered_sites (
+                    site_id, name, base_url, domain, status,
+                    sitemap_url, crawl_depth, max_pages, monitor_interval_seconds,
+                    monitoring_scope, query_param_rules_json, discover_api_endpoints,
+                    auth_config_json, api_endpoints_json, allow_private_urls,
+                    created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, 'registered', %s, %s, %s, %s, %s, %s, %s, %s, '[]', %s, %s, %s)
+                """,
+                (
+                    site_id,
+                    name,
+                    base_url,
+                    domain,
+                    validated_sitemap,
+                    request.crawl_depth,
+                    request.max_pages,
+                    request.monitor_interval_seconds,
+                    request.monitoring_scope,
+                    qrules_json,
+                    int(request.discover_api_endpoints),
+                    auth_json,
+                    allow_priv_db,
+                    now,
+                    now,
+                ),
+            )
+
         try:
-            with closing(self._connect()) as conn, conn:
-                existing = conn.execute(
-                    "SELECT site_id FROM registered_sites WHERE base_url = ?",
-                    (base_url,),
-                ).fetchone()
-                if existing is not None:
-                    raise DuplicateSiteError(f"Website '{base_url}' is already registered.")
-                conn.execute(
-                    """
-                    INSERT INTO registered_sites (
-                        site_id, name, base_url, domain, status,
-                        sitemap_url, crawl_depth, max_pages, monitor_interval_seconds,
-                        monitoring_scope, query_param_rules_json, discover_api_endpoints,
-                        auth_config_json, api_endpoints_json, allow_private_urls,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
-                    """,
-                    (
-                        site_id,
-                        name,
-                        base_url,
-                        domain,
-                        validated_sitemap,
-                        request.crawl_depth,
-                        request.max_pages,
-                        request.monitor_interval_seconds,
-                        request.monitoring_scope,
-                        qrules_json,
-                        int(request.discover_api_endpoints),
-                        auth_json,
-                        allow_priv_db,
-                        now,
-                        now,
-                    ),
-                )
-        except sqlite3.IntegrityError as exc:
+            self._run_tx(_op)
+        except psycopg.IntegrityError as exc:
             raise DuplicateSiteError(f"Website '{base_url}' is already registered.") from exc
 
         stored = self.get_site(site_id)
@@ -1975,11 +2180,12 @@ class MonitorStorage:
     def get_site_auth_config(self, site_id: str) -> dict[str, Any] | None:
         """Fetch raw optional auth_config JSON for internal crawler/check use."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT auth_config_json FROM registered_sites WHERE site_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT auth_config_json FROM registered_sites WHERE site_id = %s",
                 (site_id,),
             ).fetchone()
+        )
         if row is None or not row["auth_config_json"]:
             return None
         parsed = _parse_json(row["auth_config_json"], None)
@@ -2002,77 +2208,112 @@ class MonitorStorage:
         updates: list[str] = []
         params: list[Any] = []
         if payload.name is not None and payload.name.strip():
-            updates.append("name = ?")
+            updates.append("name = %s")
             params.append(payload.name.strip())
         if payload.sitemap_url is not None:
             cleaned_sm = payload.sitemap_url.strip()
             if cleaned_sm:
                 cleaned_sm = validate_http_url(cleaned_sm, allow_private=allow_private)
-            updates.append("sitemap_url = ?")
+            updates.append("sitemap_url = %s")
             params.append(cleaned_sm or None)
         if payload.crawl_depth is not None:
-            updates.append("crawl_depth = ?")
+            updates.append("crawl_depth = %s")
             params.append(payload.crawl_depth)
         if payload.max_pages is not None:
-            updates.append("max_pages = ?")
+            updates.append("max_pages = %s")
             params.append(payload.max_pages)
         if payload.monitor_interval_seconds is not None:
-            updates.append("monitor_interval_seconds = ?")
+            updates.append("monitor_interval_seconds = %s")
             params.append(payload.monitor_interval_seconds)
         if payload.monitoring_scope is not None:
-            updates.append("monitoring_scope = ?")
+            updates.append("monitoring_scope = %s")
             params.append(payload.monitoring_scope)
         if payload.query_param_rules is not None:
-            updates.append("query_param_rules_json = ?")
+            updates.append("query_param_rules_json = %s")
             params.append(json.dumps(payload.query_param_rules))
         if payload.discover_api_endpoints is not None:
-            updates.append("discover_api_endpoints = ?")
+            updates.append("discover_api_endpoints = %s")
             params.append(int(payload.discover_api_endpoints))
         if payload.auth_config is not None:
-            updates.append("auth_config_json = ?")
+            updates.append("auth_config_json = %s")
             params.append(json.dumps(payload.auth_config) if payload.auth_config else None)
         if not updates:
             return existing
-        updates.append("updated_at = ?")
+        updates.append("updated_at = %s")
         params.append(utc_now_iso())
         params.append(site_id)
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                f"UPDATE registered_sites SET {', '.join(updates)} WHERE site_id = ?",
+        self._run_tx(
+            lambda conn: conn.execute(
+                f"UPDATE registered_sites SET {', '.join(updates)} WHERE site_id = %s",
                 tuple(params),
             )
+        )
         return self.get_site(site_id)
 
     def save_site_api_endpoints(self, site_id: str, endpoints: list[dict[str, Any]]) -> None:
         """Persist discovered public JSON API endpoint metadata on a registered website."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "UPDATE registered_sites SET api_endpoints_json = ?, updated_at = ? WHERE site_id = ?",
+        self._run_tx(
+            lambda conn: conn.execute(
+                "UPDATE registered_sites SET api_endpoints_json = %s, updated_at = %s WHERE site_id = %s",
                 (json.dumps(endpoints[:50], ensure_ascii=False), utc_now_iso(), site_id),
             )
+        )
 
     def get_site(self, site_id: str) -> RegisteredSite | None:
         """Fetch a registered website and its page counts by ID."""
         self.init_db()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> RegisteredSite | None:
             row = conn.execute(
-                "SELECT * FROM registered_sites WHERE site_id = ?",
+                "SELECT * FROM registered_sites WHERE site_id = %s",
                 (site_id,),
             ).fetchone()
             if row is None:
                 return None
             counts = self._get_site_counts(conn, site_id)
-        return self._row_to_site(row, counts)
+            return self._row_to_site(row, counts)
+
+        return self._run_tx(_op)
 
     def list_sites(self) -> list[RegisteredSite]:
-        """List all registered websites ordered newest first."""
+        """List all registered websites ordered newest first with aggregated page counts."""
         self.init_db()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> list[RegisteredSite]:
             rows = conn.execute(
-                "SELECT * FROM registered_sites ORDER BY created_at DESC"
+                """
+                SELECT
+                    rs.*,
+                    COALESCE(dc.discovered_count, 0) AS discovered_count,
+                    COALESCE(dc.failed_count, 0) AS failed_count,
+                    COALESCE(dc.monitored_count, 0) AS monitored_count
+                FROM registered_sites rs
+                LEFT JOIN (
+                    SELECT
+                        site_id,
+                        SUM(CASE WHEN discovery_status = 'discovered' THEN 1 ELSE 0 END) AS discovered_count,
+                        SUM(CASE WHEN discovery_status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                        SUM(CASE WHEN monitor_target_id IS NOT NULL THEN 1 ELSE 0 END) AS monitored_count
+                    FROM discovered_pages
+                    GROUP BY site_id
+                ) dc ON dc.site_id = rs.site_id
+                ORDER BY rs.created_at DESC
+                """
             ).fetchall()
-            return [self._row_to_site(row, self._get_site_counts(conn, row["site_id"])) for row in rows]
+            return [
+                self._row_to_site(
+                    row,
+                    (
+                        int(row["discovered_count"] or 0),
+                        int(row["failed_count"] or 0),
+                        int(row["monitored_count"] or 0),
+                    ),
+                )
+                for row in rows
+            ]
+
+        return self._run_tx(_op)
 
     def update_site_discovery_state(
         self,
@@ -2091,22 +2332,22 @@ class MonitorStorage:
     ) -> None:
         """Update discovery status and timestamps on a registered site."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
+        self._run_tx(
+            lambda conn: conn.execute(
                 """
                 UPDATE registered_sites
-                SET status = ?,
-                    sitemap_url = COALESCE(?, sitemap_url),
-                    crawl_depth = COALESCE(?, crawl_depth),
-                    max_pages = COALESCE(?, max_pages),
-                    monitor_interval_seconds = COALESCE(?, monitor_interval_seconds),
-                    monitoring_scope = COALESCE(?, monitoring_scope),
-                    discover_api_endpoints = COALESCE(?, discover_api_endpoints),
-                    discovery_started_at = COALESCE(?, discovery_started_at),
-                    discovery_completed_at = ?,
-                    discovery_error = ?,
-                    updated_at = ?
-                WHERE site_id = ?
+                SET status = %s,
+                    sitemap_url = COALESCE(%s, sitemap_url),
+                    crawl_depth = COALESCE(%s, crawl_depth),
+                    max_pages = COALESCE(%s, max_pages),
+                    monitor_interval_seconds = COALESCE(%s, monitor_interval_seconds),
+                    monitoring_scope = COALESCE(%s, monitoring_scope),
+                    discover_api_endpoints = COALESCE(%s, discover_api_endpoints),
+                    discovery_started_at = COALESCE(%s, discovery_started_at),
+                    discovery_completed_at = %s,
+                    discovery_error = %s,
+                    updated_at = %s
+                WHERE site_id = %s
                 """,
                 (
                     status,
@@ -2123,6 +2364,7 @@ class MonitorStorage:
                     site_id,
                 ),
             )
+        )
 
     def upsert_discovered_page(
         self,
@@ -2157,9 +2399,13 @@ class MonitorStorage:
             else ("pending" if monitor_target_id else "discovered")
         )
 
-        with closing(self._connect()) as conn, conn:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any] | None:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"page:{site_id}:{normalized_url}",),
+            )
             existing = conn.execute(
-                "SELECT * FROM discovered_pages WHERE site_id = ? AND url = ?",
+                "SELECT * FROM discovered_pages WHERE site_id = %s AND url = %s",
                 (site_id, normalized_url),
             ).fetchone()
             if existing is None:
@@ -2171,7 +2417,7 @@ class MonitorStorage:
                         crawl_depth, priority, page_category, discovery_source,
                         discovery_status, monitoring_status, http_status, error_details,
                         monitor_target_id, discovered_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         page_id,
@@ -2212,20 +2458,20 @@ class MonitorStorage:
                 conn.execute(
                     """
                     UPDATE discovered_pages
-                    SET title = ?,
-                        original_url = CASE WHEN original_url = '' THEN ? ELSE original_url END,
-                        canonical_url = COALESCE(?, canonical_url),
-                        crawl_depth = MIN(crawl_depth, ?),
-                        priority = ?,
-                        page_category = CASE WHEN ? != 'Other / Unknown' THEN ? ELSE page_category END,
-                        discovery_source = COALESCE(NULLIF(discovery_source, ''), ?),
-                        discovery_status = ?,
-                        monitoring_status = ?,
-                        http_status = ?,
-                        error_details = ?,
-                        monitor_target_id = COALESCE(?, monitor_target_id),
-                        updated_at = ?
-                    WHERE page_id = ?
+                    SET title = %s,
+                        original_url = CASE WHEN original_url = '' THEN %s ELSE original_url END,
+                        canonical_url = COALESCE(%s, canonical_url),
+                        crawl_depth = LEAST(crawl_depth, %s),
+                        priority = %s,
+                        page_category = CASE WHEN %s != 'Other / Unknown' THEN %s ELSE page_category END,
+                        discovery_source = COALESCE(NULLIF(discovery_source, ''), %s),
+                        discovery_status = %s,
+                        monitoring_status = %s,
+                        http_status = %s,
+                        error_details = %s,
+                        monitor_target_id = COALESCE(%s, monitor_target_id),
+                        updated_at = %s
+                    WHERE page_id = %s
                     """,
                     (
                         clean_title or existing["title"],
@@ -2245,10 +2491,12 @@ class MonitorStorage:
                         page_id,
                     ),
                 )
-            row = conn.execute(
-                "SELECT * FROM discovered_pages WHERE page_id = ?",
+            return conn.execute(
+                "SELECT * FROM discovered_pages WHERE page_id = %s",
                 (page_id,),
             ).fetchone()
+
+        row = self._run_tx(_op)
         assert row is not None
         return self._row_to_discovered_page(row)
 
@@ -2263,16 +2511,17 @@ class MonitorStorage:
     ) -> None:
         """Update discovered_pages inventory status after a monitoring check completes or fails."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> None:
             if clear_error:
                 conn.execute(
                     """
                     UPDATE discovered_pages
-                    SET monitoring_status = ?,
-                        last_successful_scan_at = COALESCE(?, last_successful_scan_at),
+                    SET monitoring_status = %s,
+                        last_successful_scan_at = COALESCE(%s, last_successful_scan_at),
                         last_scan_error = NULL,
-                        updated_at = ?
-                    WHERE monitor_target_id = ?
+                        updated_at = %s
+                    WHERE monitor_target_id = %s
                     """,
                     (monitoring_status, last_successful_scan_at, utc_now_iso(), target_id),
                 )
@@ -2280,11 +2529,11 @@ class MonitorStorage:
                 conn.execute(
                     """
                     UPDATE discovered_pages
-                    SET monitoring_status = ?,
-                        last_successful_scan_at = COALESCE(?, last_successful_scan_at),
-                        last_scan_error = COALESCE(?, last_scan_error),
-                        updated_at = ?
-                    WHERE monitor_target_id = ?
+                    SET monitoring_status = %s,
+                        last_successful_scan_at = COALESCE(%s, last_successful_scan_at),
+                        last_scan_error = COALESCE(%s, last_scan_error),
+                        updated_at = %s
+                    WHERE monitor_target_id = %s
                     """,
                     (
                         monitoring_status,
@@ -2295,14 +2544,16 @@ class MonitorStorage:
                     ),
                 )
 
+        self._run_tx(_op)
+
     def list_discovered_pages(self, site_id: str) -> list[DiscoveredPageRecord]:
         """List discovered pages for a website ordered by priority, crawl depth, and discovery time."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM discovered_pages
-                WHERE site_id = ?
+                WHERE site_id = %s
                 ORDER BY
                     CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
                     crawl_depth ASC,
@@ -2310,6 +2561,7 @@ class MonitorStorage:
                 """,
                 (site_id,),
             ).fetchall()
+        )
         return [self._row_to_discovered_page(row) for row in rows]
 
     def get_site_discovery_status(self, site_id: str) -> SiteDiscoveryStatus | None:
@@ -2333,11 +2585,12 @@ class MonitorStorage:
     def get_site_page_for_target(self, target_id: str) -> tuple[str | None, str]:
         """Return (site_id, page_id) for a monitor target, falling back to (None, target_id)."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = ? LIMIT 1",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = %s LIMIT 1",
                 (target_id,),
             ).fetchone()
+        )
         if row is not None:
             return row["site_id"], row["page_id"]
         return None, target_id
@@ -2345,28 +2598,31 @@ class MonitorStorage:
     def resolve_page_or_target(self, page_or_target_id: str) -> tuple[str | None, str, str | None] | None:
         """Resolve either a discovered page_id or monitor target_id to (site_id, page_id, target_id)."""
         self.init_db()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[str | None, str, str | None] | None:
             page_row = conn.execute(
-                "SELECT site_id, page_id, monitor_target_id FROM discovered_pages WHERE page_id = ? LIMIT 1",
+                "SELECT site_id, page_id, monitor_target_id FROM discovered_pages WHERE page_id = %s LIMIT 1",
                 (page_or_target_id,),
             ).fetchone()
             if page_row is not None:
                 return page_row["site_id"], page_row["page_id"], page_row["monitor_target_id"]
             target_row = conn.execute(
-                "SELECT target_id FROM monitor_targets WHERE target_id = ? LIMIT 1",
+                "SELECT target_id FROM monitor_targets WHERE target_id = %s LIMIT 1",
                 (page_or_target_id,),
             ).fetchone()
             if target_row is not None:
                 linked = conn.execute(
-                    "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = ? LIMIT 1",
+                    "SELECT site_id, page_id FROM discovered_pages WHERE monitor_target_id = %s LIMIT 1",
                     (page_or_target_id,),
                 ).fetchone()
                 if linked is not None:
                     return linked["site_id"], linked["page_id"], page_or_target_id
                 return None, page_or_target_id, page_or_target_id
-        return None
+            return None
 
-    def _row_to_page_snapshot(self, row: sqlite3.Row) -> PageSnapshotRecord:
+        return self._run_tx(_op)
+
+    def _row_to_page_snapshot(self, row: Mapping[str, Any]) -> PageSnapshotRecord:
         keys = row.keys()
         components = _parse_json(row["components_json"], [])
         entities = _parse_json(row["entities_json"], {})
@@ -2418,18 +2674,19 @@ class MonitorStorage:
             api_data=api_data if isinstance(api_data, list) else [],
         )
 
-    def _row_to_page_snapshot_summary(self, row: sqlite3.Row) -> PageSnapshotSummary:
+    def _row_to_page_snapshot_summary(self, row: Mapping[str, Any]) -> PageSnapshotSummary:
         full = self._row_to_page_snapshot(row)
         return PageSnapshotSummary.model_validate(full.model_dump())
 
     def count_checks(self, target_id: str) -> int:
         """Return total executed checks recorded for a monitoring target."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM monitor_checks WHERE target_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT COUNT(*) AS cnt FROM monitor_checks WHERE target_id = %s",
                 (target_id,),
             ).fetchone()
+        )
         return int(row["cnt"] or 0) if row is not None else 0
 
     def save_page_snapshot(
@@ -2449,29 +2706,10 @@ class MonitorStorage:
     ) -> tuple[PageSnapshotRecord, bool]:
         """Save a baseline or changed Phase 3 page snapshot, avoiding duplicate identical snapshots."""
         self.init_db()
-        latest = self.get_latest_page_snapshot(target_id)
-        active = self.get_active_baseline_page_snapshot(target_id)
         page_hash = str(processed["page_hash"])
         resources_hash = str(processed.get("resources_hash") or "")
         visual_hash = str(processed.get("visual_hash") or "")
         api_hash = str(processed.get("api_hash") or "")
-        if (
-            not force
-            and active is not None
-            and active.page_hash == page_hash
-            and active.resources_hash == resources_hash
-            and active.visual_hash == visual_hash
-            and active.api_hash == api_hash
-        ):
-            return active, False
-
-        next_version = 1 if latest is None else latest.version_number + 1
-        snapshot_id = str(uuid.uuid4())
-        is_baseline = latest is None
-
-        snap_dir = self.settings.storage_dir / "targets" / target_id / "snapshots"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        dom_file = snap_dir / f"s{next_version:04d}_dom.json.gz"
         dom_payload = {
             "url": processed.get("url", final_url),
             "page_title": processed.get("page_title", page_title),
@@ -2481,17 +2719,58 @@ class MonitorStorage:
             "resources": processed.get("resources", {}),
             "api_data": processed.get("api_data", []),
         }
-        dom_file.write_bytes(
-            gzip.compress(
-                json.dumps(dom_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
+        compressed_dom = gzip.compress(
+            json.dumps(dom_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
-        dom_rel = self._to_portable_path(dom_file)
         viewport = processed.get("viewport") or {"width": 1440, "height": 900}
 
-        with closing(self._connect()) as conn, conn:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[PageSnapshotRecord, bool]:
             conn.execute(
-                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = ?",
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"snapshot:{target_id}",),
+            )
+            latest_row = conn.execute(
+                """
+                SELECT * FROM page_snapshots
+                WHERE page_id = %s OR target_id = %s
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (target_id, target_id),
+            ).fetchone()
+            latest = self._row_to_page_snapshot(latest_row) if latest_row is not None else None
+
+            active_row = conn.execute(
+                """
+                SELECT * FROM page_snapshots
+                WHERE (page_id = %s OR target_id = %s) AND is_active_baseline = 1
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (target_id, target_id),
+            ).fetchone()
+            active = self._row_to_page_snapshot(active_row) if active_row is not None else latest
+
+            if (
+                not force
+                and active is not None
+                and active.page_hash == page_hash
+                and active.resources_hash == resources_hash
+                and active.visual_hash == visual_hash
+                and active.api_hash == api_hash
+            ):
+                return active, False
+
+            next_version = 1 if latest is None else latest.version_number + 1
+            snapshot_id = str(uuid.uuid4())
+            is_baseline = latest is None
+            dom_rel = f"targets/{target_id}/snapshots/s{next_version:04d}_dom.json.gz"
+
+            self.object_store.put_bytes(
+                dom_rel, compressed_dom, content_type="application/gzip", conn=conn
+            )
+            conn.execute(
+                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = %s",
                 (target_id,),
             )
             conn.execute(
@@ -2505,7 +2784,7 @@ class MonitorStorage:
                     section_hashes_json, element_hashes_json,
                     components_json, entities_json, layout_json, resources_json, api_data_json,
                     normalized_dom_path, screenshot_path, is_baseline, is_active_baseline
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
                 """,
                 (
                     snapshot_id,
@@ -2537,47 +2816,55 @@ class MonitorStorage:
                     int(is_baseline),
                 ),
             )
-        saved = self.get_page_snapshot_by_id(snapshot_id)
-        assert saved is not None
-        return saved, True
+            saved_row = conn.execute(
+                "SELECT * FROM page_snapshots WHERE snapshot_id = %s",
+                (snapshot_id,),
+            ).fetchone()
+            assert saved_row is not None
+            return self._row_to_page_snapshot(saved_row), True
+
+        return self._run_tx(_op)
 
     def update_page_snapshot_screenshot(self, snapshot_id: str, screenshot_path: str) -> None:
         """Associate a valid stored screenshot path with a Phase 3 snapshot."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "UPDATE page_snapshots SET screenshot_path = ? WHERE snapshot_id = ?",
+        self._run_tx(
+            lambda conn: conn.execute(
+                "UPDATE page_snapshots SET screenshot_path = %s WHERE snapshot_id = %s",
                 (screenshot_path, snapshot_id),
             )
+        )
 
     def get_latest_page_snapshot(self, page_or_target_id: str) -> PageSnapshotRecord | None:
         """Fetch the latest stored Phase 3 snapshot by page_id or target_id."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+        row = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM page_snapshots
-                WHERE page_id = ? OR target_id = ?
+                WHERE page_id = %s OR target_id = %s
                 ORDER BY version_number DESC
                 LIMIT 1
                 """,
                 (page_or_target_id, page_or_target_id),
             ).fetchone()
+        )
         return self._row_to_page_snapshot(row) if row is not None else None
 
     def get_active_baseline_page_snapshot(self, page_or_target_id: str) -> PageSnapshotRecord | None:
         """Fetch the active comparison baseline Phase 3 snapshot, falling back to the latest snapshot."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+        row = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM page_snapshots
-                WHERE (page_id = ? OR target_id = ?) AND is_active_baseline = 1
+                WHERE (page_id = %s OR target_id = %s) AND is_active_baseline = 1
                 ORDER BY version_number DESC
                 LIMIT 1
                 """,
                 (page_or_target_id, page_or_target_id),
             ).fetchone()
+        )
         if row is not None:
             return self._row_to_page_snapshot(row)
         return self.get_latest_page_snapshot(page_or_target_id)
@@ -2602,23 +2889,25 @@ class MonitorStorage:
         prev_active = self.get_active_baseline_page_snapshot(target_snap.target_id)
         prev_active_ver = prev_active.version_number if prev_active is not None else None
 
-        with closing(self._connect()) as conn, conn:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> None:
             conn.execute(
-                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = ?",
+                "UPDATE page_snapshots SET is_active_baseline = 0 WHERE target_id = %s",
                 (target_snap.target_id,),
             )
             conn.execute(
-                "UPDATE page_snapshots SET is_active_baseline = 1 WHERE snapshot_id = ?",
+                "UPDATE page_snapshots SET is_active_baseline = 1 WHERE snapshot_id = %s",
                 (target_snap.snapshot_id,),
             )
             conn.execute(
                 """
                 UPDATE monitor_targets
-                SET active_baseline_version = ?, updated_at = ?
-                WHERE target_id = ?
+                SET active_baseline_version = %s, updated_at = %s
+                WHERE target_id = %s
                 """,
                 (target_snap.version_number, utc_now_iso(), target_snap.target_id),
             )
+
+        self._run_tx(_op)
 
         restored = self.get_page_snapshot_by_id(snapshot_id)
         assert restored is not None
@@ -2627,36 +2916,94 @@ class MonitorStorage:
     def get_page_snapshot_by_id(self, snapshot_id: str) -> PageSnapshotRecord | None:
         """Fetch a single stored Phase 3 snapshot by snapshot_id."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM page_snapshots WHERE snapshot_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT * FROM page_snapshots WHERE snapshot_id = %s",
                 (snapshot_id,),
             ).fetchone()
+        )
         return self._row_to_page_snapshot(row) if row is not None else None
 
     def list_page_snapshots(self, page_or_target_id: str, limit: int = 50) -> list[PageSnapshotSummary]:
-        """List stored Phase 3 snapshot history for a page or target newest first."""
+        """List stored Phase 3 snapshot history for a page or target newest first without loading full hash blobs."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 """
-                SELECT * FROM page_snapshots
-                WHERE page_id = ? OR target_id = ?
+                SELECT
+                    snapshot_id, site_id, page_id, target_id, version_number,
+                    url, final_url, page_title, captured_at,
+                    viewport_width, viewport_height,
+                    page_hash, dom_content_hash, dom_structure_hash,
+                    resources_hash, visual_hash, api_hash,
+                    normalized_dom_path, screenshot_path,
+                    components_json, entities_json, layout_json,
+                    is_baseline, is_active_baseline
+                FROM page_snapshots
+                WHERE page_id = %s OR target_id = %s
                 ORDER BY version_number DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (page_or_target_id, page_or_target_id, limit),
             ).fetchall()
-        return [self._row_to_page_snapshot_summary(row) for row in rows]
+        )
+        summaries: list[PageSnapshotSummary] = []
+        for row in rows:
+            keys = row.keys()
+            components = _parse_json(row["components_json"], [])
+            entities = _parse_json(row["entities_json"], {})
+            layout = _parse_json(row["layout_json"], [])
+            entity_counts = {
+                k: len(v) if isinstance(v, list) else 0 for k, v in entities.items()
+            }
+            summaries.append(
+                PageSnapshotSummary(
+                    snapshot_id=row["snapshot_id"],
+                    site_id=row["site_id"],
+                    page_id=row["page_id"],
+                    target_id=row["target_id"],
+                    version_number=int(row["version_number"]),
+                    url=row["url"],
+                    final_url=row["final_url"],
+                    page_title=row["page_title"],
+                    captured_at=row["captured_at"],
+                    viewport={
+                        "width": int(row["viewport_width"]),
+                        "height": int(row["viewport_height"]),
+                    },
+                    page_hash=row["page_hash"],
+                    dom_content_hash=row["dom_content_hash"],
+                    dom_structure_hash=row["dom_structure_hash"],
+                    resources_hash=row["resources_hash"] if "resources_hash" in keys and row["resources_hash"] else "",
+                    visual_hash=row["visual_hash"] if "visual_hash" in keys and row["visual_hash"] else "",
+                    api_hash=row["api_hash"] if "api_hash" in keys and row["api_hash"] else "",
+                    normalized_dom_path=row["normalized_dom_path"],
+                    screenshot_path=row["screenshot_path"] if "screenshot_path" in keys else None,
+                    component_count=len(components),
+                    entity_counts=entity_counts,
+                    layout_count=len(layout),
+                    is_baseline=bool(row["is_baseline"]),
+                    is_active_baseline=(
+                        bool(row["is_active_baseline"])
+                        if "is_active_baseline" in keys and row["is_active_baseline"] is not None
+                        else False
+                    ),
+                )
+            )
+        return summaries
 
     def load_normalized_dom(self, snapshot: PageSnapshotSummary) -> dict[str, Any]:
         """Decompress and parse the stored normalized DOM JSON artifact."""
-        path = self.resolve_artifact_path(snapshot.normalized_dom_path)
-        raw = gzip.decompress(path.read_bytes()).decode("utf-8")
+        raw_bytes = self.object_store.get_bytes(snapshot.normalized_dom_path)
+        if raw_bytes is None:
+            raise FileNotFoundError(
+                f"Normalized DOM object '{snapshot.normalized_dom_path}' not found in Neon."
+            )
+        raw = gzip.decompress(raw_bytes).decode("utf-8")
         data = json.loads(raw)
         return data if isinstance(data, dict) else {}
 
-    def _row_to_change_event(self, row: sqlite3.Row) -> ChangeEventRecord:
+    def _row_to_change_event(self, row: Mapping[str, Any]) -> ChangeEventRecord:
         keys = row.keys()
         return ChangeEventRecord(
             event_id=row["event_id"],
@@ -2714,11 +3061,12 @@ class MonitorStorage:
         ).hexdigest()
 
         now = detected_at or utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[ChangeEventRecord, bool]:
             existing_pair = conn.execute(
                 """
                 SELECT * FROM change_events
-                WHERE target_id = ? AND previous_snapshot_id = ? AND current_snapshot_id = ?
+                WHERE target_id = %s AND previous_snapshot_id = %s AND current_snapshot_id = %s
                 LIMIT 1
                 """,
                 (target_id, previous_snapshot_id, current_snapshot_id),
@@ -2729,7 +3077,7 @@ class MonitorStorage:
             latest_row = conn.execute(
                 """
                 SELECT * FROM change_events
-                WHERE target_id = ?
+                WHERE target_id = %s
                 ORDER BY detected_at DESC
                 LIMIT 1
                 """,
@@ -2752,7 +3100,7 @@ class MonitorStorage:
                     changed_component, changed_entities_json,
                     before_values_json, after_values_json,
                     event_fingerprint, detected_at, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'new', %s)
                 """,
                 (
                     event_id,
@@ -2774,20 +3122,23 @@ class MonitorStorage:
                 ),
             )
             created_row = conn.execute(
-                "SELECT * FROM change_events WHERE event_id = ?",
+                "SELECT * FROM change_events WHERE event_id = %s",
                 (event_id,),
             ).fetchone()
-        assert created_row is not None
-        return self._row_to_change_event(created_row), True
+            assert created_row is not None
+            return self._row_to_change_event(created_row), True
+
+        return self._run_tx(_op)
 
     def get_change_event(self, event_id: str) -> ChangeEventRecord | None:
         """Retrieve a single persisted change event by ID."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM change_events WHERE event_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT * FROM change_events WHERE event_id = %s",
                 (event_id,),
             ).fetchone()
+        )
         return self._row_to_change_event(row) if row is not None else None
 
     def list_change_events(
@@ -2806,33 +3157,34 @@ class MonitorStorage:
         clauses: list[str] = []
         params: list[Any] = []
         if site_id is not None:
-            clauses.append("site_id = ?")
+            clauses.append("site_id = %s")
             params.append(site_id)
         if page_id is not None:
-            clauses.append("(page_id = ? OR target_id = ?)")
+            clauses.append("(page_id = %s OR target_id = %s)")
             params.extend([page_id, page_id])
         if target_id is not None:
-            clauses.append("target_id = ?")
+            clauses.append("target_id = %s")
             params.append(target_id)
         if severity is not None:
-            clauses.append("severity = ?")
+            clauses.append("severity = %s")
             params.append(severity)
         if status is not None:
-            clauses.append("status = ?")
+            clauses.append("status = %s")
             params.append(status)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 f"""
                 SELECT * FROM change_events
                 {where_sql}
                 ORDER BY detected_at DESC
-                LIMIT ? OFFSET ?
+                LIMIT %s OFFSET %s
                 """,
                 tuple(params),
             ).fetchall()
+        )
         return [self._row_to_change_event(row) for row in rows]
 
     def update_change_event_status(
@@ -2842,36 +3194,29 @@ class MonitorStorage:
     ) -> ChangeEventRecord | None:
         """Update the workflow status of an existing change event."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any] | None:
             cur = conn.execute(
                 """
                 UPDATE change_events
-                SET status = ?, updated_at = ?
-                WHERE event_id = ?
+                SET status = %s, updated_at = %s
+                WHERE event_id = %s
                 """,
                 (status, utc_now_iso(), event_id),
             )
             if cur.rowcount == 0:
                 return None
-            row = conn.execute(
-                "SELECT * FROM change_events WHERE event_id = ?",
+            return conn.execute(
+                "SELECT * FROM change_events WHERE event_id = %s",
                 (event_id,),
             ).fetchone()
+
+        row = self._run_tx(_op)
         return self._row_to_change_event(row) if row is not None else None
 
-    @staticmethod
-    def _write_png_atomic(target_path: Path, data: bytes) -> None:
-        """Write PNG bytes atomically and clean up temporary file if writing fails."""
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_suffix(".png.tmp")
-        try:
-            tmp_path.write_bytes(data)
-            tmp_path.replace(target_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
 
-    def _row_to_change_evidence(self, row: sqlite3.Row) -> ChangeEvidenceRecord:
+
+    def _row_to_change_evidence(self, row: Mapping[str, Any]) -> ChangeEvidenceRecord:
         keys = row.keys()
         regions_raw = _parse_json(row["changed_regions_json"], [])
         return ChangeEvidenceRecord(
@@ -2909,11 +3254,12 @@ class MonitorStorage:
     def get_change_evidence_by_event(self, event_id: str) -> ChangeEvidenceRecord | None:
         """Fetch stored screenshot evidence metadata for an event."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM change_evidence WHERE event_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT * FROM change_evidence WHERE event_id = %s",
                 (event_id,),
             ).fetchone()
+        )
         return self._row_to_change_evidence(row) if row is not None else None
 
     def update_change_event_evidence_status(
@@ -2925,15 +3271,16 @@ class MonitorStorage:
     ) -> None:
         """Update evidence status and optional evidence_id on a change event."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
+        self._run_tx(
+            lambda conn: conn.execute(
                 """
                 UPDATE change_events
-                SET evidence_status = ?, evidence_id = COALESCE(?, evidence_id), updated_at = ?
-                WHERE event_id = ?
+                SET evidence_status = %s, evidence_id = COALESCE(%s, evidence_id), updated_at = %s
+                WHERE event_id = %s
                 """,
                 (evidence_status, evidence_id, utc_now_iso(), event_id),
             )
+        )
 
     def save_change_evidence(
         self,
@@ -2964,32 +3311,32 @@ class MonitorStorage:
             return existing
 
         evidence_id = str(uuid.uuid4())
-        evidence_dir = (
-            self.settings.storage_dir
-            / "targets"
-            / event.target_id
-            / "evidence"
-            / event.event_id
-        )
+        evidence_prefix = f"targets/{event.target_id}/evidence/{event.event_id}"
 
         before_rel: str | None = reuse_before_screenshot_path
         after_rel: str | None = None
         diff_rel: str | None = None
-        if before_png is not None:
-            before_file = evidence_dir / "before.png"
-            self._write_png_atomic(before_file, before_png)
-            before_rel = self._to_portable_path(before_file)
-        if after_png is not None:
-            after_file = evidence_dir / "after.png"
-            self._write_png_atomic(after_file, after_png)
-            after_rel = self._to_portable_path(after_file)
-        if diff_png is not None:
-            diff_file = evidence_dir / "diff.png"
-            self._write_png_atomic(diff_file, diff_png)
-            diff_rel = self._to_portable_path(diff_file)
-
         now = utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> None:
+            resolved_before = before_rel
+            resolved_after = after_rel
+            resolved_diff = diff_rel
+            if before_png is not None:
+                resolved_before = f"{evidence_prefix}/before.png"
+                self.object_store.put_bytes(
+                    resolved_before, before_png, content_type="image/png", conn=conn
+                )
+            if after_png is not None:
+                resolved_after = f"{evidence_prefix}/after.png"
+                self.object_store.put_bytes(
+                    resolved_after, after_png, content_type="image/png", conn=conn
+                )
+            if diff_png is not None:
+                resolved_diff = f"{evidence_prefix}/diff.png"
+                self.object_store.put_bytes(
+                    resolved_diff, diff_png, content_type="image/png", conn=conn
+                )
             conn.execute(
                 """
                 INSERT INTO change_evidence (
@@ -3002,7 +3349,7 @@ class MonitorStorage:
                     captured_at, evidence_status, evidence_policy,
                     screenshot_generation_status, error_details,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     evidence_id,
@@ -3012,9 +3359,9 @@ class MonitorStorage:
                     event.target_id,
                     event.previous_snapshot_id,
                     event.current_snapshot_id,
-                    before_rel,
-                    after_rel,
-                    diff_rel,
+                    resolved_before,
+                    resolved_after,
+                    resolved_diff,
                     capture_mode,
                     viewport_width,
                     viewport_height,
@@ -3035,11 +3382,13 @@ class MonitorStorage:
             conn.execute(
                 """
                 UPDATE change_events
-                SET evidence_status = ?, evidence_id = ?, updated_at = ?
-                WHERE event_id = ?
+                SET evidence_status = %s, evidence_id = %s, updated_at = %s
+                WHERE event_id = %s
                 """,
                 (evidence_status, evidence_id, now, event.event_id),
             )
+
+        self._run_tx(_op)
 
         stored = self.get_change_evidence_by_event(event.event_id)
         assert stored is not None
@@ -3061,24 +3410,25 @@ class MonitorStorage:
         clauses: list[str] = []
         params: list[Any] = []
         if site_id is not None:
-            clauses.append("dp.site_id = ?")
+            clauses.append("dp.site_id = %s")
             params.append(site_id)
         if discovery_status is not None:
-            clauses.append("dp.discovery_status = ?")
+            clauses.append("dp.discovery_status = %s")
             params.append(discovery_status)
         if page_category is not None:
-            clauses.append("dp.page_category = ?")
+            clauses.append("dp.page_category = %s")
             params.append(page_category)
         if monitoring_status is not None:
-            clauses.append("dp.monitoring_status = ?")
+            clauses.append("dp.monitoring_status = %s")
             params.append(monitoring_status)
         if search and search.strip():
             like = f"%{search.strip()}%"
-            clauses.append("(dp.url LIKE ? OR dp.title LIKE ? OR rs.name LIKE ?)")
+            clauses.append("(dp.url ILIKE %s OR dp.title ILIKE %s OR rs.name ILIKE %s)")
             params.extend([like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
             count_row = conn.execute(
                 f"""
                 SELECT COUNT(*) AS cnt
@@ -3100,52 +3450,59 @@ class MonitorStorage:
                     mt.interval_seconds AS interval_seconds,
                     mt.last_checked_at AS last_checked_at,
                     mt.next_run_at AS next_run_at,
-                    (
-                        SELECT mc.status FROM monitor_checks mc
-                        WHERE mc.target_id = dp.monitor_target_id
-                        ORDER BY mc.checked_at DESC LIMIT 1
-                    ) AS last_check_status,
-                    (
-                        SELECT mc.execution_status FROM monitor_checks mc
-                        WHERE mc.target_id = dp.monitor_target_id
-                        ORDER BY mc.checked_at DESC LIMIT 1
-                    ) AS last_execution_status,
-                    (
-                        SELECT mc.screenshot_generation_status FROM monitor_checks mc
-                        WHERE mc.target_id = dp.monitor_target_id
-                        ORDER BY mc.checked_at DESC LIMIT 1
-                    ) AS last_screenshot_generation_status,
-                    (
-                        SELECT mc.error_details FROM monitor_checks mc
-                        WHERE mc.target_id = dp.monitor_target_id
-                        ORDER BY mc.checked_at DESC LIMIT 1
-                    ) AS last_check_error,
-                    (
-                        SELECT ps.page_hash FROM page_snapshots ps
-                        WHERE ps.page_id = dp.page_id OR ps.target_id = dp.monitor_target_id
-                        ORDER BY ps.version_number DESC LIMIT 1
-                    ) AS latest_page_hash,
-                    (
-                        SELECT COUNT(*) FROM page_snapshots ps
-                        WHERE ps.page_id = dp.page_id OR ps.target_id = dp.monitor_target_id
-                    ) AS snapshot_count,
-                    (
-                        SELECT COUNT(*) FROM change_events ce
-                        WHERE ce.page_id = dp.page_id OR ce.target_id = dp.monitor_target_id
-                    ) AS event_count,
-                    (
-                        SELECT MAX(ce.detected_at) FROM change_events ce
-                        WHERE ce.page_id = dp.page_id OR ce.target_id = dp.monitor_target_id
-                    ) AS last_event_at
+                    lc.status AS last_check_status,
+                    lc.execution_status AS last_execution_status,
+                    lc.screenshot_generation_status AS last_screenshot_generation_status,
+                    lc.error_details AS last_check_error,
+                    ls.latest_page_hash AS latest_page_hash,
+                    COALESCE(ss.snapshot_count, 0) AS snapshot_count,
+                    COALESCE(es.event_count, 0) AS event_count,
+                    es.last_event_at AS last_event_at
                 FROM discovered_pages dp
                 JOIN registered_sites rs ON rs.site_id = dp.site_id
                 LEFT JOIN monitor_targets mt ON mt.target_id = dp.monitor_target_id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        mc.status,
+                        mc.execution_status,
+                        mc.screenshot_generation_status,
+                        mc.error_details
+                    FROM monitor_checks mc
+                    WHERE mc.target_id = dp.monitor_target_id
+                    ORDER BY mc.checked_at DESC
+                    LIMIT 1
+                ) lc ON dp.monitor_target_id IS NOT NULL
+                LEFT JOIN LATERAL (
+                    SELECT ps.page_hash AS latest_page_hash
+                    FROM page_snapshots ps
+                    WHERE ps.page_id = dp.page_id
+                       OR (dp.monitor_target_id IS NOT NULL AND ps.target_id = dp.monitor_target_id)
+                    ORDER BY ps.version_number DESC
+                    LIMIT 1
+                ) ls ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*) AS snapshot_count
+                    FROM page_snapshots ps
+                    WHERE ps.page_id = dp.page_id
+                       OR (dp.monitor_target_id IS NOT NULL AND ps.target_id = dp.monitor_target_id)
+                ) ss ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COUNT(*) AS event_count,
+                        MAX(ce.detected_at) AS last_event_at
+                    FROM change_events ce
+                    WHERE ce.page_id = dp.page_id
+                       OR (dp.monitor_target_id IS NOT NULL AND ce.target_id = dp.monitor_target_id)
+                ) es ON TRUE
                 {where_sql}
                 ORDER BY dp.discovered_at DESC, dp.crawl_depth ASC
-                LIMIT ? OFFSET ?
+                LIMIT %s OFFSET %s
                 """,
                 tuple([*params, limit, offset]),
             ).fetchall()
+            return total_matching, rows
+
+        total_matching, rows = self._run_tx(_op)
 
         records = [
             PageOverviewRecord(
@@ -3216,7 +3573,8 @@ class MonitorStorage:
     def get_dashboard_summary(self) -> DashboardSummary:
         """Compute aggregated dashboard counts and recent monitoring/event activity."""
         self.init_db()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> DashboardSummary:
             site_row = conn.execute(
                 """
                 SELECT
@@ -3265,47 +3623,52 @@ class MonitorStorage:
                 "SELECT * FROM change_events ORDER BY detected_at DESC LIMIT 10"
             ).fetchall()
 
-        return DashboardSummary(
-            total_sites=int(site_row["total"] or 0) if site_row else 0,
-            discovering_sites=int(site_row["discovering"] or 0) if site_row else 0,
-            total_discovered_pages=int(page_row["discovered"] or 0) if page_row else 0,
-            total_failed_pages=int(page_row["failed"] or 0) if page_row else 0,
-            total_targets=int(target_row["total"] or 0) if target_row else 0,
-            active_targets=int(target_row["active"] or 0) if target_row else 0,
-            total_events=total_events,
-            events_by_severity=sev_counts,
-            events_by_status=status_counts,
-            recent_checks=[self._row_to_check(r) for r in check_rows],
-            recent_events=[self._row_to_change_event(r) for r in event_rows],
-            recent_errors=[self._row_to_check(r) for r in error_rows],
-        )
+            return DashboardSummary(
+                total_sites=int(site_row["total"] or 0) if site_row else 0,
+                discovering_sites=int(site_row["discovering"] or 0) if site_row else 0,
+                total_discovered_pages=int(page_row["discovered"] or 0) if page_row else 0,
+                total_failed_pages=int(page_row["failed"] or 0) if page_row else 0,
+                total_targets=int(target_row["total"] or 0) if target_row else 0,
+                active_targets=int(target_row["active"] or 0) if target_row else 0,
+                total_events=total_events,
+                events_by_severity=sev_counts,
+                events_by_status=status_counts,
+                recent_checks=[self._row_to_check(r) for r in check_rows],
+                recent_events=[self._row_to_change_event(r) for r in event_rows],
+                recent_errors=[self._row_to_check(r) for r in error_rows],
+            )
+
+        return self._run_tx(_op)
 
     def get_discovered_page(self, page_id: str) -> DiscoveredPageRecord | None:
         """Fetch a single discovered page record by page_id."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM discovered_pages WHERE page_id = ?",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT * FROM discovered_pages WHERE page_id = %s",
                 (page_id,),
             ).fetchone()
+        )
         return self._row_to_discovered_page(row) if row is not None else None
 
     def link_page_target(self, page_id: str, target_id: str) -> None:
         """Link a discovered page row to its monitor_target_id."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "UPDATE discovered_pages SET monitor_target_id = ?, updated_at = ? WHERE page_id = ?",
+        self._run_tx(
+            lambda conn: conn.execute(
+                "UPDATE discovered_pages SET monitor_target_id = %s, updated_at = %s WHERE page_id = %s",
                 (target_id, utc_now_iso(), page_id),
             )
+        )
 
     def _remove_target_artifact_dirs(
         self,
         target_ids: set[str],
         extra_paths: set[str] | None = None,
+        *,
+        conn: psycopg.Connection[dict[str, Any]] | None = None,
     ) -> int:
-        """Safely remove stored artifact directories and files inside storage_dir/targets."""
-        targets_root = (self.settings.storage_dir / "targets").resolve()
+        """Safely remove stored target prefixes and objects from Neon object storage."""
         removed = 0
         removed_prefixes: tuple[str, ...] = tuple(
             f"targets/{tid}/" for tid in target_ids if tid
@@ -3313,42 +3676,33 @@ class MonitorStorage:
         for target_id in target_ids:
             if not target_id:
                 continue
-            target_dir = (targets_root / target_id).resolve()
-            if (
-                target_dir != targets_root
-                and target_dir.is_relative_to(targets_root)
-                and target_dir.is_dir()
-            ):
-                shutil.rmtree(target_dir, ignore_errors=True)
+            deleted_count = self.object_store.delete_prefix(f"targets/{target_id}", conn=conn)
+            if deleted_count > 0:
                 removed += 1
 
+        remaining_keys: list[str] = []
         for raw_path in extra_paths or set():
             if not raw_path:
                 continue
-            normalized_raw = raw_path.replace("\\", "/").lstrip("/")
+            try:
+                normalized_raw = normalize_object_key(raw_path)
+            except ValueError:
+                continue
             if removed_prefixes and normalized_raw.startswith(removed_prefixes):
                 continue
-            resolved = self.resolve_artifact_path(raw_path).resolve()
-            if (
-                resolved != targets_root
-                and resolved.is_relative_to(targets_root)
-                and resolved.is_file()
-            ):
-                resolved.unlink(missing_ok=True)
-                parent = resolved.parent
-                while parent != targets_root and parent.is_relative_to(targets_root) and parent.is_dir():
-                    if any(parent.iterdir()):
-                        break
-                    parent.rmdir()
-                    parent = parent.parent
+            if normalized_raw.startswith("targets/"):
+                remaining_keys.append(normalized_raw)
+        if remaining_keys:
+            self.object_store.delete_keys(remaining_keys, conn=conn)
         return removed
 
     def delete_site(self, site_id: str) -> dict[str, int] | None:
         """Transactionally delete a registered site, its pages/targets/snapshots/events/evidence, and artifact files."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, int] | None:
             exists = conn.execute(
-                "SELECT 1 FROM registered_sites WHERE site_id = ?",
+                "SELECT 1 FROM registered_sites WHERE site_id = %s",
                 (site_id,),
             ).fetchone()
             if exists is None:
@@ -3356,10 +3710,10 @@ class MonitorStorage:
 
             candidate_targets: set[str] = set()
             for sql in (
-                "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = ? AND monitor_target_id IS NOT NULL",
-                "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = ? AND target_id IS NOT NULL",
-                "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = ? AND target_id IS NOT NULL",
-                "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = ? AND target_id IS NOT NULL",
+                "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = %s AND monitor_target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = %s AND target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = %s AND target_id IS NOT NULL",
+                "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = %s AND target_id IS NOT NULL",
             ):
                 for row in conn.execute(sql, (site_id,)).fetchall():
                     if row["tid"]:
@@ -3368,7 +3722,7 @@ class MonitorStorage:
             other_referenced: set[str] = {
                 str(r["tid"])
                 for r in conn.execute(
-                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != ? AND monitor_target_id IS NOT NULL",
+                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != %s AND monitor_target_id IS NOT NULL",
                     (site_id,),
                 ).fetchall()
                 if r["tid"]
@@ -3377,7 +3731,7 @@ class MonitorStorage:
 
             artifact_paths: set[str] = set()
             for row in conn.execute(
-                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = ?",
+                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = %s",
                 (site_id,),
             ).fetchall():
                 if row["normalized_dom_path"]:
@@ -3385,22 +3739,22 @@ class MonitorStorage:
                 if row["screenshot_path"]:
                     artifact_paths.add(str(row["screenshot_path"]))
             for row in conn.execute(
-                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = ?",
+                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = %s",
                 (site_id,),
             ).fetchall():
                 for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
                     if row[col]:
                         artifact_paths.add(str(row[col]))
 
-            del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = ?", (site_id,)).rowcount
-            del_events = conn.execute("DELETE FROM change_events WHERE site_id = ?", (site_id,)).rowcount
-            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = ?", (site_id,)).rowcount
-            del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = ?", (site_id,)).rowcount
-            del_sites = conn.execute("DELETE FROM registered_sites WHERE site_id = ?", (site_id,)).rowcount
+            del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = %s", (site_id,)).rowcount
+            del_events = conn.execute("DELETE FROM change_events WHERE site_id = %s", (site_id,)).rowcount
+            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = %s", (site_id,)).rowcount
+            del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = %s", (site_id,)).rowcount
+            del_sites = conn.execute("DELETE FROM registered_sites WHERE site_id = %s", (site_id,)).rowcount
 
             del_targets = 0
             if removable_targets:
-                placeholders = ",".join("?" for _ in removable_targets)
+                placeholders = ",".join("%s" for _ in removable_targets)
                 del_targets = int(
                     conn.execute(
                         f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
@@ -3409,23 +3763,28 @@ class MonitorStorage:
                     or 0
                 )
 
-        removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
-        return {
-            "deleted_sites": int(del_sites or 0),
-            "deleted_pages": int(del_pages or 0),
-            "deleted_targets": int(del_targets),
-            "deleted_snapshots": int(del_snapshots or 0),
-            "deleted_events": int(del_events or 0),
-            "deleted_evidence": int(del_evidence or 0),
-            "deleted_artifact_dirs": removed_dirs,
-        }
+            removed_dirs = self._remove_target_artifact_dirs(
+                removable_targets, artifact_paths, conn=conn
+            )
+            return {
+                "deleted_sites": int(del_sites or 0),
+                "deleted_pages": int(del_pages or 0),
+                "deleted_targets": int(del_targets),
+                "deleted_snapshots": int(del_snapshots or 0),
+                "deleted_events": int(del_events or 0),
+                "deleted_evidence": int(del_evidence or 0),
+                "deleted_artifact_dirs": removed_dirs,
+            }
+
+        return self._run_tx(_op)
 
     def delete_discovered_page(self, page_id: str) -> dict[str, int] | None:
         """Transactionally delete a discovered page, unreferenced target, snapshots/events/evidence, and files."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, int] | None:
             row = conn.execute(
-                "SELECT site_id, monitor_target_id FROM discovered_pages WHERE page_id = ?",
+                "SELECT site_id, monitor_target_id FROM discovered_pages WHERE page_id = %s",
                 (page_id,),
             ).fetchone()
             if row is None:
@@ -3435,7 +3794,7 @@ class MonitorStorage:
             removable_targets: set[str] = set()
             if target_id:
                 other_ref = conn.execute(
-                    "SELECT 1 FROM discovered_pages WHERE page_id != ? AND monitor_target_id = ? LIMIT 1",
+                    "SELECT 1 FROM discovered_pages WHERE page_id != %s AND monitor_target_id = %s LIMIT 1",
                     (page_id, target_id),
                 ).fetchone()
                 if other_ref is None:
@@ -3443,7 +3802,7 @@ class MonitorStorage:
 
             artifact_paths: set[str] = set()
             for srow in conn.execute(
-                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE page_id = ?",
+                "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE page_id = %s",
                 (page_id,),
             ).fetchall():
                 if srow["normalized_dom_path"]:
@@ -3451,21 +3810,21 @@ class MonitorStorage:
                 if srow["screenshot_path"]:
                     artifact_paths.add(str(srow["screenshot_path"]))
             for erow in conn.execute(
-                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE page_id = ?",
+                "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE page_id = %s",
                 (page_id,),
             ).fetchall():
                 for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
                     if erow[col]:
                         artifact_paths.add(str(erow[col]))
 
-            del_evidence = conn.execute("DELETE FROM change_evidence WHERE page_id = ?", (page_id,)).rowcount
-            del_events = conn.execute("DELETE FROM change_events WHERE page_id = ?", (page_id,)).rowcount
-            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE page_id = ?", (page_id,)).rowcount
-            del_pages = conn.execute("DELETE FROM discovered_pages WHERE page_id = ?", (page_id,)).rowcount
+            del_evidence = conn.execute("DELETE FROM change_evidence WHERE page_id = %s", (page_id,)).rowcount
+            del_events = conn.execute("DELETE FROM change_events WHERE page_id = %s", (page_id,)).rowcount
+            del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE page_id = %s", (page_id,)).rowcount
+            del_pages = conn.execute("DELETE FROM discovered_pages WHERE page_id = %s", (page_id,)).rowcount
 
             del_targets = 0
             if removable_targets:
-                placeholders = ",".join("?" for _ in removable_targets)
+                placeholders = ",".join("%s" for _ in removable_targets)
                 del_targets = int(
                     conn.execute(
                         f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
@@ -3474,15 +3833,19 @@ class MonitorStorage:
                     or 0
                 )
 
-        removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
-        return {
-            "deleted_pages": int(del_pages or 0),
-            "deleted_targets": int(del_targets),
-            "deleted_snapshots": int(del_snapshots or 0),
-            "deleted_events": int(del_events or 0),
-            "deleted_evidence": int(del_evidence or 0),
-            "deleted_artifact_dirs": removed_dirs,
-        }
+            removed_dirs = self._remove_target_artifact_dirs(
+                removable_targets, artifact_paths, conn=conn
+            )
+            return {
+                "deleted_pages": int(del_pages or 0),
+                "deleted_targets": int(del_targets),
+                "deleted_snapshots": int(del_snapshots or 0),
+                "deleted_events": int(del_events or 0),
+                "deleted_evidence": int(del_evidence or 0),
+                "deleted_artifact_dirs": removed_dirs,
+            }
+
+        return self._run_tx(_op)
 
     def clear_monitoring_data(
         self,
@@ -3504,13 +3867,13 @@ class MonitorStorage:
                 assert res is not None
                 return res
 
-            with closing(self._connect()) as conn, conn:
+            def _clear_site(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, int]:
                 candidate_targets: set[str] = set()
                 for sql in (
-                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = ? AND monitor_target_id IS NOT NULL",
-                    "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = ? AND target_id IS NOT NULL",
-                    "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = ? AND target_id IS NOT NULL",
-                    "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = ? AND target_id IS NOT NULL",
+                    "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id = %s AND monitor_target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM page_snapshots WHERE site_id = %s AND target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM change_events WHERE site_id = %s AND target_id IS NOT NULL",
+                    "SELECT DISTINCT target_id AS tid FROM change_evidence WHERE site_id = %s AND target_id IS NOT NULL",
                 ):
                     for row in conn.execute(sql, (site_id,)).fetchall():
                         if row["tid"]:
@@ -3519,7 +3882,7 @@ class MonitorStorage:
                 other_referenced: set[str] = {
                     str(r["tid"])
                     for r in conn.execute(
-                        "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != ? AND monitor_target_id IS NOT NULL",
+                        "SELECT monitor_target_id AS tid FROM discovered_pages WHERE site_id != %s AND monitor_target_id IS NOT NULL",
                         (site_id,),
                     ).fetchall()
                     if r["tid"]
@@ -3528,7 +3891,7 @@ class MonitorStorage:
 
                 artifact_paths: set[str] = set()
                 for row in conn.execute(
-                    "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = ?",
+                    "SELECT normalized_dom_path, screenshot_path FROM page_snapshots WHERE site_id = %s",
                     (site_id,),
                 ).fetchall():
                     if row["normalized_dom_path"]:
@@ -3536,20 +3899,20 @@ class MonitorStorage:
                     if row["screenshot_path"]:
                         artifact_paths.add(str(row["screenshot_path"]))
                 for row in conn.execute(
-                    "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = ?",
+                    "SELECT before_screenshot_path, after_screenshot_path, diff_screenshot_path FROM change_evidence WHERE site_id = %s",
                     (site_id,),
                 ).fetchall():
                     for col in ("before_screenshot_path", "after_screenshot_path", "diff_screenshot_path"):
                         if row[col]:
                             artifact_paths.add(str(row[col]))
 
-                del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = ?", (site_id,)).rowcount
-                del_events = conn.execute("DELETE FROM change_events WHERE site_id = ?", (site_id,)).rowcount
-                del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = ?", (site_id,)).rowcount
-                del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = ?", (site_id,)).rowcount
+                del_evidence = conn.execute("DELETE FROM change_evidence WHERE site_id = %s", (site_id,)).rowcount
+                del_events = conn.execute("DELETE FROM change_events WHERE site_id = %s", (site_id,)).rowcount
+                del_snapshots = conn.execute("DELETE FROM page_snapshots WHERE site_id = %s", (site_id,)).rowcount
+                del_pages = conn.execute("DELETE FROM discovered_pages WHERE site_id = %s", (site_id,)).rowcount
                 del_targets = 0
                 if removable_targets:
-                    placeholders = ",".join("?" for _ in removable_targets)
+                    placeholders = ",".join("%s" for _ in removable_targets)
                     del_targets = int(
                         conn.execute(
                             f"DELETE FROM monitor_targets WHERE target_id IN ({placeholders})",
@@ -3565,25 +3928,29 @@ class MonitorStorage:
                         discovery_started_at = NULL,
                         discovery_completed_at = NULL,
                         discovery_error = NULL,
-                        updated_at = ?
-                    WHERE site_id = ?
+                        updated_at = %s
+                    WHERE site_id = %s
                     """,
                     (now, site_id),
                 )
 
-            removed_dirs = self._remove_target_artifact_dirs(removable_targets, artifact_paths)
-            return {
-                "deleted_sites": 0,
-                "deleted_pages": int(del_pages or 0),
-                "deleted_targets": int(del_targets),
-                "deleted_snapshots": int(del_snapshots or 0),
-                "deleted_events": int(del_events or 0),
-                "deleted_evidence": int(del_evidence or 0),
-                "deleted_artifact_dirs": removed_dirs,
-            }
+                removed_dirs = self._remove_target_artifact_dirs(
+                    removable_targets, artifact_paths, conn=conn
+                )
+                return {
+                    "deleted_sites": 0,
+                    "deleted_pages": int(del_pages or 0),
+                    "deleted_targets": int(del_targets),
+                    "deleted_snapshots": int(del_snapshots or 0),
+                    "deleted_events": int(del_events or 0),
+                    "deleted_evidence": int(del_evidence or 0),
+                    "deleted_artifact_dirs": removed_dirs,
+                }
 
-        # Clear all monitoring data across the monitoring SQLite store in leaf-to-root FK order.
-        with closing(self._connect()) as conn, conn:
+            return self._run_tx(_clear_site)
+
+        # Clear all monitoring data across the monitoring store in leaf-to-root FK order.
+        def _clear_all(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, int]:
             del_evidence = conn.execute("DELETE FROM change_evidence").rowcount
             del_events = conn.execute("DELETE FROM change_events").rowcount
             del_scan_pages = conn.execute("DELETE FROM scan_page_results").rowcount
@@ -3605,45 +3972,36 @@ class MonitorStorage:
                         discovery_started_at = NULL,
                         discovery_completed_at = NULL,
                         discovery_error = NULL,
-                        updated_at = ?
+                        updated_at = %s
                     """,
                     (now,),
                 )
 
-        targets_root = (self.settings.storage_dir / "targets").resolve()
-        removed_dirs = 0
-        if targets_root.is_dir():
-            for child in list(targets_root.iterdir()):
-                try:
-                    if child.is_dir() and child.is_relative_to(targets_root):
-                        shutil.rmtree(child, ignore_errors=True)
-                        removed_dirs += 1
-                    elif child.is_file() and child.is_relative_to(targets_root):
-                        child.unlink(missing_ok=True)
-                except OSError:
-                    continue
+            removed_dirs = self.object_store.delete_prefix("targets", conn=conn)
+            return {
+                "deleted_sites": int(del_sites or 0),
+                "deleted_pages": int(del_pages or 0),
+                "deleted_targets": int(del_targets or 0),
+                "deleted_snapshots": int(del_snapshots or 0),
+                "deleted_versions": int(del_versions or 0),
+                "deleted_checks": int(del_checks or 0),
+                "deleted_events": int(del_events or 0),
+                "deleted_evidence": int(del_evidence or 0),
+                "deleted_scans": int(del_scans or 0),
+                "deleted_scan_pages": int(del_scan_pages or 0),
+                "deleted_artifact_dirs": removed_dirs,
+            }
 
-        return {
-            "deleted_sites": int(del_sites or 0),
-            "deleted_pages": int(del_pages or 0),
-            "deleted_targets": int(del_targets or 0),
-            "deleted_snapshots": int(del_snapshots or 0),
-            "deleted_versions": int(del_versions or 0),
-            "deleted_checks": int(del_checks or 0),
-            "deleted_events": int(del_events or 0),
-            "deleted_evidence": int(del_evidence or 0),
-            "deleted_scans": int(del_scans or 0),
-            "deleted_scan_pages": int(del_scan_pages or 0),
-            "deleted_artifact_dirs": removed_dirs,
-        }
+        return self._run_tx(_clear_all)
 
     def get_site_by_base_url(self, url: str) -> RegisteredSite | None:
         """Fetch an existing registered site matching normalized base_url."""
         self.init_db()
         norm = normalize_http_url(url) or url.strip()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> RegisteredSite | None:
             row = conn.execute(
-                "SELECT * FROM registered_sites WHERE base_url = ? LIMIT 1",
+                "SELECT * FROM registered_sites WHERE base_url = %s LIMIT 1",
                 (norm,),
             ).fetchone()
             if row is None:
@@ -3651,7 +4009,9 @@ class MonitorStorage:
             counts = self._get_site_counts(conn, row["site_id"])
             return self._row_to_site(row, counts)
 
-    def _row_to_scan_run(self, row: sqlite3.Row) -> ScanRunRecord:
+        return self._run_tx(_op)
+
+    def _row_to_scan_run(self, row: Mapping[str, Any]) -> ScanRunRecord:
         keys = row.keys()
         raw_status = row["status"]
         changed_count = int(row["changed_count"] or 0)
@@ -3714,7 +4074,7 @@ class MonitorStorage:
             error_details=row["error_details"],
         )
 
-    def _row_to_scan_page_result(self, row: sqlite3.Row) -> ScanPageResultRecord:
+    def _row_to_scan_page_result(self, row: Mapping[str, Any]) -> ScanPageResultRecord:
         keys = row.keys()
         return ScanPageResultRecord(
             result_id=row["result_id"],
@@ -3761,20 +4121,20 @@ class MonitorStorage:
         clauses = ["status = 'completed'", "pages_scanned > failed_count"]
         params: list[Any] = []
         if site_id and url:
-            clauses.append("(site_id = ? OR url = ?)")
+            clauses.append("(site_id = %s OR url = %s)")
             params.extend([site_id, url])
         elif site_id:
-            clauses.append("site_id = ?")
+            clauses.append("site_id = %s")
             params.append(site_id)
         elif url:
-            clauses.append("url = ?")
+            clauses.append("url = %s")
             params.append(url)
         if before_scan_number is not None:
-            clauses.append("scan_number < ?")
+            clauses.append("scan_number < %s")
             params.append(before_scan_number)
 
-        with closing(self._connect()) as conn:
-            row = conn.execute(
+        row = self._run_tx(
+            lambda conn: conn.execute(
                 f"""
                 SELECT * FROM scan_runs
                 WHERE {' AND '.join(clauses)}
@@ -3783,6 +4143,7 @@ class MonitorStorage:
                 """,
                 tuple(params),
             ).fetchone()
+        )
         return self._row_to_scan_run(row) if row is not None else None
 
     def site_has_snapshots(
@@ -3794,22 +4155,25 @@ class MonitorStorage:
         """Return True if any page snapshots already exist for the given site or URL."""
         self.init_db()
         norm_url = normalize_http_url(url) or url if url else None
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> bool:
             if site_id:
                 row = conn.execute(
-                    "SELECT 1 FROM page_snapshots WHERE site_id = ? LIMIT 1",
+                    "SELECT 1 FROM page_snapshots WHERE site_id = %s LIMIT 1",
                     (site_id,),
                 ).fetchone()
                 if row is not None:
                     return True
             if norm_url:
                 row = conn.execute(
-                    "SELECT 1 FROM page_snapshots WHERE url = ? OR final_url = ? LIMIT 1",
+                    "SELECT 1 FROM page_snapshots WHERE url = %s OR final_url = %s LIMIT 1",
                     (norm_url, norm_url),
                 ).fetchone()
                 if row is not None:
                     return True
-        return False
+            return False
+
+        return self._run_tx(_op)
 
     def create_scan_run(
         self,
@@ -3831,7 +4195,9 @@ class MonitorStorage:
         self.init_db()
         scan_id = str(uuid.uuid4())
         started_at = utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> None:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('scan_runs_seq'))")
             max_row = conn.execute("SELECT COALESCE(MAX(scan_number), 0) AS m FROM scan_runs").fetchone()
             scan_number = int(max_row["m"] or 0) + 1
             conn.execute(
@@ -3842,7 +4208,7 @@ class MonitorStorage:
                     previous_scan_id, previous_scan_number, baseline_scan_id,
                     baseline_description, pages_scanned, changed_count, change_count,
                     unchanged_count, failed_count, started_at, completed_at, error_details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'running', ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, NULL, NULL)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'running', 'running', %s, %s, %s, %s, %s, 0, 0, 0, 0, 0, %s, NULL, NULL)
                 """,
                 (
                     scan_id,
@@ -3862,6 +4228,8 @@ class MonitorStorage:
                     started_at,
                 ),
             )
+
+        self._run_tx(_op)
         created = self.get_scan_run(scan_id)
         assert created is not None
         return created
@@ -3914,20 +4282,24 @@ class MonitorStorage:
             ("error_details", error_details),
         ):
             if val is not None:
-                updates.append(f"{col} = ?")
+                updates.append(f"{col} = %s")
                 params.append(val)
         if not updates:
             return self.get_scan_run(scan_id)
         params.append(scan_id)
-        with closing(self._connect()) as conn, conn:
-            conn.execute(f"UPDATE scan_runs SET {', '.join(updates)} WHERE scan_id = ?", tuple(params))
+        self._run_tx(
+            lambda conn: conn.execute(
+                f"UPDATE scan_runs SET {', '.join(updates)} WHERE scan_id = %s",
+                tuple(params),
+            )
+        )
         return self.get_scan_run(scan_id)
 
     def upsert_scan_page_result(self, item: ScanPageResultRecord) -> ScanPageResultRecord:
         """Persist or update one per-page result inside a scan run."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
+        self._run_tx(
+            lambda conn: conn.execute(
                 """
                 INSERT INTO scan_page_results (
                     result_id, scan_id, page_id, target_id, url, title, result_status,
@@ -3941,7 +4313,7 @@ class MonitorStorage:
                     before_screenshot_url,
                     after_screenshot_url, diff_screenshot_url, snapshot_screenshot_url,
                     error_details, detected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(result_id) DO UPDATE SET
                     result_status = excluded.result_status,
                     check_id = excluded.check_id,
@@ -4001,6 +4373,7 @@ class MonitorStorage:
                     item.detected_at,
                 ),
             )
+        )
         return item
 
     def list_scan_runs(
@@ -4011,37 +4384,40 @@ class MonitorStorage:
     ) -> list[ScanRunRecord]:
         """List scan runs ordered newest first, optionally filtered by website."""
         self.init_db()
-        with closing(self._connect()) as conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> list[dict[str, Any]]:
             if site_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM scan_runs WHERE site_id = ? ORDER BY scan_number DESC LIMIT ?",
+                return conn.execute(
+                    "SELECT * FROM scan_runs WHERE site_id = %s ORDER BY scan_number DESC LIMIT %s",
                     (site_id, limit),
                 ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM scan_runs ORDER BY scan_number DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            return conn.execute(
+                "SELECT * FROM scan_runs ORDER BY scan_number DESC LIMIT %s",
+                (limit,),
+            ).fetchall()
+
+        rows = self._run_tx(_op)
         return [self._row_to_scan_run(r) for r in rows]
 
     def get_scan_run(self, scan_id: str) -> ScanRunRecord | None:
         """Fetch a single scan run record by ID."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM scan_runs WHERE scan_id = ? LIMIT 1",
+        row = self._run_tx(
+            lambda conn: conn.execute(
+                "SELECT * FROM scan_runs WHERE scan_id = %s LIMIT 1",
                 (scan_id,),
             ).fetchone()
+        )
         return self._row_to_scan_run(row) if row is not None else None
 
     def list_scan_page_results(self, scan_id: str) -> list[ScanPageResultRecord]:
         """List per-page scan results for a scan run, changed pages first and newest detections first."""
         self.init_db()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
+        rows = self._run_tx(
+            lambda conn: conn.execute(
                 """
                 SELECT * FROM scan_page_results
-                WHERE scan_id = ?
+                WHERE scan_id = %s
                 ORDER BY
                     CASE result_status
                         WHEN 'changed' THEN 0
@@ -4054,16 +4430,18 @@ class MonitorStorage:
                 """,
                 (scan_id,),
             ).fetchall()
+        )
         return [self._row_to_scan_page_result(r) for r in rows]
 
     def delete_scan_run(self, scan_id: str) -> bool:
         """Remove a scan entry from Scan History without deleting snapshots or site data."""
         self.init_db()
-        with closing(self._connect()) as conn, conn:
-            cur = conn.execute("DELETE FROM scan_runs WHERE scan_id = ?", (scan_id,))
-            return (cur.rowcount or 0) > 0
+        cur = self._run_tx(
+            lambda conn: conn.execute("DELETE FROM scan_runs WHERE scan_id = %s", (scan_id,))
+        )
+        return (cur.rowcount or 0) > 0
 
-    def _row_to_scan_queue_job(self, row: sqlite3.Row) -> ScanQueueJobRecord:
+    def _row_to_scan_queue_job(self, row: Mapping[str, Any]) -> ScanQueueJobRecord:
         return ScanQueueJobRecord(
             job_id=row["job_id"],
             scan_id=row["scan_id"],
@@ -4099,12 +4477,13 @@ class MonitorStorage:
         """Enqueue a page monitoring job if no active pending/running job already exists for it."""
         self.init_db()
         now = utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[ScanQueueJobRecord, bool]:
             if scan_id is not None:
                 existing = conn.execute(
                     """
                     SELECT * FROM scan_queue
-                    WHERE target_id = ? AND scan_id = ? AND status IN ('pending', 'running')
+                    WHERE target_id = %s AND scan_id = %s AND status IN ('pending', 'running')
                     LIMIT 1
                     """,
                     (target_id, scan_id),
@@ -4113,7 +4492,7 @@ class MonitorStorage:
                 existing = conn.execute(
                     """
                     SELECT * FROM scan_queue
-                    WHERE target_id = ? AND scan_id IS NULL AND status IN ('pending', 'running')
+                    WHERE target_id = %s AND scan_id IS NULL AND status IN ('pending', 'running')
                     LIMIT 1
                     """,
                     (target_id,),
@@ -4128,7 +4507,7 @@ class MonitorStorage:
                     job_id, scan_id, site_id, page_id, target_id, url,
                     job_type, status, priority, attempt_count, max_retries,
                     next_retry_at, error_details, created_at, started_at, completed_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, NULL, NULL, ?, NULL, NULL, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', %s, 0, %s, NULL, NULL, %s, NULL, NULL, %s)
                 """,
                 (
                     job_id,
@@ -4145,34 +4524,39 @@ class MonitorStorage:
                 ),
             )
             row = conn.execute(
-                "SELECT * FROM scan_queue WHERE job_id = ?",
+                "SELECT * FROM scan_queue WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
-        assert row is not None
-        return self._row_to_scan_queue_job(row), True
+            assert row is not None
+            return self._row_to_scan_queue_job(row), True
+
+        return self._run_tx(_op)
 
     def claim_scan_job(self, job_id: str) -> ScanQueueJobRecord | None:
         """Atomically transition a pending scan queue job to running and increment attempt_count."""
         self.init_db()
         now = utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any] | None:
             cur = conn.execute(
                 """
                 UPDATE scan_queue
                 SET status = 'running',
                     attempt_count = attempt_count + 1,
-                    started_at = COALESCE(started_at, ?),
-                    updated_at = ?
-                WHERE job_id = ? AND status = 'pending'
+                    started_at = COALESCE(started_at, %s),
+                    updated_at = %s
+                WHERE job_id = %s AND status = 'pending'
                 """,
                 (now, now, job_id),
             )
             if (cur.rowcount or 0) == 0:
                 return None
-            row = conn.execute(
-                "SELECT * FROM scan_queue WHERE job_id = ?",
+            return conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
+
+        row = self._run_tx(_op)
         return self._row_to_scan_queue_job(row) if row is not None else None
 
     def claim_next_due_queue_jobs(
@@ -4185,66 +4569,74 @@ class MonitorStorage:
         """Atomically claim up to `limit` pending due queue jobs ordered by priority and age."""
         self.init_db()
         cutoff = now_iso or utc_now_iso()
-        claimed: list[ScanQueueJobRecord] = []
-        with closing(self._connect()) as conn, conn:
-            clauses = ["status = 'pending'", "(next_retry_at IS NULL OR next_retry_at <= ?)"]
-            params: list[Any] = [cutoff]
-            if scan_id is not None:
-                clauses.append("scan_id = ?")
-                params.append(scan_id)
-            rows = conn.execute(
-                f"""
-                SELECT job_id FROM scan_queue
-                WHERE {' AND '.join(clauses)}
-                ORDER BY
-                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
-                    created_at ASC
-                LIMIT ?
-                """,
-                tuple([*params, max(1, limit)]),
-            ).fetchall()
-            for r in rows:
-                cur = conn.execute(
-                    """
-                    UPDATE scan_queue
-                    SET status = 'running',
-                        attempt_count = attempt_count + 1,
-                        started_at = COALESCE(started_at, ?),
-                        updated_at = ?
-                    WHERE job_id = ? AND status = 'pending'
+
+        def _claim() -> list[ScanQueueJobRecord]:
+            claimed: list[ScanQueueJobRecord] = []
+            with self._connect() as conn:
+                clauses = ["status = 'pending'", "(next_retry_at IS NULL OR next_retry_at <= %s)"]
+                params: list[Any] = [cutoff]
+                if scan_id is not None:
+                    clauses.append("scan_id = %s")
+                    params.append(scan_id)
+                rows = conn.execute(
+                    f"""
+                    SELECT job_id FROM scan_queue
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY
+                        CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                        created_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
                     """,
-                    (cutoff, cutoff, r["job_id"]),
-                )
-                if (cur.rowcount or 0) > 0:
-                    job_row = conn.execute(
-                        "SELECT * FROM scan_queue WHERE job_id = ?",
-                        (r["job_id"],),
-                    ).fetchone()
-                    if job_row is not None:
-                        claimed.append(self._row_to_scan_queue_job(job_row))
-        return claimed
+                    tuple([*params, max(1, limit)]),
+                ).fetchall()
+                for r in rows:
+                    cur = conn.execute(
+                        """
+                        UPDATE scan_queue
+                        SET status = 'running',
+                            attempt_count = attempt_count + 1,
+                            started_at = COALESCE(started_at, %s),
+                            updated_at = %s
+                        WHERE job_id = %s AND status = 'pending'
+                        """,
+                        (cutoff, cutoff, r["job_id"]),
+                    )
+                    if (cur.rowcount or 0) > 0:
+                        job_row = conn.execute(
+                            "SELECT * FROM scan_queue WHERE job_id = %s",
+                            (r["job_id"],),
+                        ).fetchone()
+                        if job_row is not None:
+                            claimed.append(self._row_to_scan_queue_job(job_row))
+            return claimed
+
+        return run_with_db_retry(_claim)
 
     def complete_scan_job(self, job_id: str) -> ScanQueueJobRecord | None:
         """Mark a running scan queue job completed."""
         self.init_db()
         now = utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any] | None:
             conn.execute(
                 """
                 UPDATE scan_queue
                 SET status = 'completed',
-                    completed_at = ?,
+                    completed_at = %s,
                     next_retry_at = NULL,
                     error_details = NULL,
-                    updated_at = ?
-                WHERE job_id = ?
+                    updated_at = %s
+                WHERE job_id = %s
                 """,
                 (now, now, job_id),
             )
-            row = conn.execute(
-                "SELECT * FROM scan_queue WHERE job_id = ?",
+            return conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
+
+        row = self._run_tx(_op)
         return self._row_to_scan_queue_job(row) if row is not None else None
 
     def fail_or_retry_scan_job(
@@ -4259,9 +4651,10 @@ class MonitorStorage:
         self.init_db()
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        with closing(self._connect()) as conn, conn:
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any] | None:
             row = conn.execute(
-                "SELECT * FROM scan_queue WHERE job_id = ?",
+                "SELECT * FROM scan_queue WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
             if row is None:
@@ -4276,10 +4669,10 @@ class MonitorStorage:
                     """
                     UPDATE scan_queue
                     SET status = 'pending',
-                        next_retry_at = ?,
-                        error_details = ?,
-                        updated_at = ?
-                    WHERE job_id = ?
+                        next_retry_at = %s,
+                        error_details = %s,
+                        updated_at = %s
+                    WHERE job_id = %s
                     """,
                     (next_retry, error_details, now, job_id),
                 )
@@ -4288,18 +4681,20 @@ class MonitorStorage:
                     """
                     UPDATE scan_queue
                     SET status = 'failed',
-                        completed_at = ?,
+                        completed_at = %s,
                         next_retry_at = NULL,
-                        error_details = ?,
-                        updated_at = ?
-                    WHERE job_id = ?
+                        error_details = %s,
+                        updated_at = %s
+                    WHERE job_id = %s
                     """,
                     (now, error_details, now, job_id),
                 )
-            updated = conn.execute(
-                "SELECT * FROM scan_queue WHERE job_id = ?",
+            return conn.execute(
+                "SELECT * FROM scan_queue WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
+
+        updated = self._run_tx(_op)
         return self._row_to_scan_queue_job(updated) if updated is not None else None
 
     def recover_stale_running_jobs(self) -> dict[str, int]:
@@ -4308,82 +4703,114 @@ class MonitorStorage:
         now = utc_now_iso()
         recovered_requeued = 0
         recovered_failed = 0
-        with closing(self._connect()) as conn, conn:
-            stale_jobs = conn.execute(
-                "SELECT job_id, attempt_count, max_retries FROM scan_queue WHERE status = 'running'"
-            ).fetchall()
-            for j in stale_jobs:
-                attempts = int(j["attempt_count"] or 0)
-                max_retries = int(j["max_retries"] or 0)
-                if attempts <= max_retries:
-                    conn.execute(
-                        """
-                        UPDATE scan_queue
-                        SET status = 'pending',
-                            next_retry_at = ?,
-                            error_details = 'Recovered after application restart; queued for retry.',
-                            updated_at = ?
-                        WHERE job_id = ?
-                        """,
-                        (now, now, j["job_id"]),
+
+        def _recover_jobs() -> tuple[int, int]:
+            requeued = 0
+            failed = 0
+            with self._connect() as conn:
+                stale_jobs = conn.execute(
+                    """
+                    SELECT job_id, attempt_count, max_retries
+                    FROM scan_queue
+                    WHERE status = 'running'
+                    FOR UPDATE SKIP LOCKED
+                    """
+                ).fetchall()
+                for j in stale_jobs:
+                    attempts = int(j["attempt_count"] or 0)
+                    max_retries = int(j["max_retries"] or 0)
+                    if attempts <= max_retries:
+                        conn.execute(
+                            """
+                            UPDATE scan_queue
+                            SET status = 'pending',
+                                next_retry_at = %s,
+                                error_details = 'Recovered after application restart; queued for retry.',
+                                updated_at = %s
+                            WHERE job_id = %s
+                            """,
+                            (now, now, j["job_id"]),
+                        )
+                        requeued += 1
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE scan_queue
+                            SET status = 'failed',
+                                completed_at = %s,
+                                error_details = 'Aborted due to unexpected application restart.',
+                                updated_at = %s
+                            WHERE job_id = %s
+                            """,
+                            (now, now, j["job_id"]),
+                        )
+                        failed += 1
+            return requeued, failed
+
+        def _recover_scans() -> int:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE scan_runs
+                    SET status = 'failed',
+                        scan_status = 'failed',
+                        completed_at = %s,
+                        error_details = COALESCE(error_details, 'Scan interrupted by application restart.')
+                    WHERE scan_id IN (
+                        SELECT scan_id FROM scan_runs WHERE status = 'running' FOR UPDATE SKIP LOCKED
                     )
-                    recovered_requeued += 1
-                else:
-                    conn.execute(
-                        """
-                        UPDATE scan_queue
-                        SET status = 'failed',
-                            completed_at = ?,
-                            error_details = 'Aborted due to unexpected application restart.',
-                            updated_at = ?
-                        WHERE job_id = ?
-                        """,
-                        (now, now, j["job_id"]),
+                    """,
+                    (now,),
+                )
+                return int(cur.rowcount or 0)
+
+        def _recover_checks() -> int:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE monitor_checks
+                    SET status = 'failed',
+                        execution_status = 'FAILED',
+                        completed_at = %s,
+                        error_details = COALESCE(error_details, 'Check interrupted by application restart.')
+                    WHERE check_id IN (
+                        SELECT check_id FROM monitor_checks
+                        WHERE status IN ('pending', 'capturing', 'comparing')
+                        FOR UPDATE SKIP LOCKED
                     )
-                    recovered_failed += 1
+                    """,
+                    (now,),
+                )
+                return int(cur.rowcount or 0)
 
-            stale_scans = conn.execute(
-                """
-                UPDATE scan_runs
-                SET status = 'failed',
-                    scan_status = 'failed',
-                    completed_at = ?,
-                    error_details = COALESCE(error_details, 'Scan interrupted by application restart.')
-                WHERE status = 'running'
-                """,
-                (now,),
-            ).rowcount or 0
+        def _recover_sites() -> int:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE registered_sites
+                    SET status = 'failed',
+                        discovery_completed_at = %s,
+                        discovery_error = COALESCE(discovery_error, 'Discovery interrupted by application restart.'),
+                        updated_at = %s
+                    WHERE site_id IN (
+                        SELECT site_id FROM registered_sites WHERE status = 'discovering' FOR UPDATE SKIP LOCKED
+                    )
+                    """,
+                    (now, now),
+                )
+                return int(cur.rowcount or 0)
 
-            stale_checks = conn.execute(
-                """
-                UPDATE monitor_checks
-                SET status = 'failed',
-                    execution_status = 'FAILED',
-                    completed_at = ?,
-                    error_details = COALESCE(error_details, 'Check interrupted by application restart.')
-                WHERE status IN ('pending', 'capturing', 'comparing')
-                """,
-                (now,),
-            ).rowcount or 0
-
-            stale_sites = conn.execute(
-                """
-                UPDATE registered_sites
-                SET status = 'failed',
-                    discovery_completed_at = ?,
-                    discovery_error = COALESCE(discovery_error, 'Discovery interrupted by application restart.'),
-                    updated_at = ?
-                WHERE status = 'discovering'
-                """,
-                (now, now),
-            ).rowcount or 0
+        recovered_requeued, recovered_failed = run_with_db_retry(_recover_jobs)
+        stale_scans = run_with_db_retry(_recover_scans)
+        stale_checks = run_with_db_retry(_recover_checks)
+        stale_sites = run_with_db_retry(_recover_sites)
 
         return {
             "requeued_jobs": recovered_requeued,
             "failed_jobs": recovered_failed,
-            "failed_scans": int(stale_scans),
-            "failed_checks": int(stale_checks),
-            "failed_sites": int(stale_sites),
+            "failed_scans": stale_scans,
+            "failed_checks": stale_checks,
+            "failed_sites": stale_sites,
         }
 
     def list_scan_queue(
@@ -4393,26 +4820,27 @@ class MonitorStorage:
         scan_id: str | None = None,
         status: QueueJobStatus | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> ScanQueueSummaryResponse:
         """Return queue counts and recent queue jobs, optionally filtered by site or scan."""
         self.init_db()
         clauses: list[str] = []
         params: list[Any] = []
         if site_id is not None:
-            clauses.append("site_id = ?")
+            clauses.append("site_id = %s")
             params.append(site_id)
         if scan_id is not None:
-            clauses.append("scan_id = ?")
+            clauses.append("scan_id = %s")
             params.append(scan_id)
         where_all = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         list_clauses = list(clauses)
         list_params = list(params)
         if status is not None:
-            list_clauses.append("status = ?")
+            list_clauses.append("status = %s")
             list_params.append(status)
         where_list = f"WHERE {' AND '.join(list_clauses)}" if list_clauses else ""
 
-        with closing(self._connect()) as conn:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
             counts_row = conn.execute(
                 f"""
                 SELECT
@@ -4426,6 +4854,8 @@ class MonitorStorage:
                 """,
                 tuple(params),
             ).fetchone()
+            if limit <= 0:
+                return counts_row, []
             rows = conn.execute(
                 f"""
                 SELECT * FROM scan_queue
@@ -4434,10 +4864,13 @@ class MonitorStorage:
                     CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END ASC,
                     CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
                     created_at DESC
-                LIMIT ?
+                LIMIT %s OFFSET %s
                 """,
-                tuple([*list_params, limit]),
+                tuple([*list_params, limit, max(0, offset)]),
             ).fetchall()
+            return counts_row, rows
+
+        counts_row, rows = self._run_tx(_op)
 
         return ScanQueueSummaryResponse(
             pending=int(counts_row["pending"] or 0) if counts_row else 0,

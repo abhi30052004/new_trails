@@ -10,11 +10,50 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_STORAGE_DIR = BACKEND_DIR / "storage"
-DEFAULT_DATABASE_PATH = DEFAULT_STORAGE_DIR / "executions.db"
+
+
+def load_env_file(env_path: Path | None = None) -> None:
+    """Load key=value pairs from backend/.env into os.environ without overwriting existing env vars."""
+    target = env_path or (BACKEND_DIR / ".env")
+    if not target.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(dotenv_path=target, override=False)
+        return
+    except ImportError:
+        pass
+
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+load_env_file()
+
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+)
 DEFAULT_NAVIGATION_TIMEOUT_MS = 30000
 DEFAULT_DOM_WAIT_MS = 5000
 DEFAULT_PAGE_INIT_WAIT_MS = 1000
@@ -191,16 +230,52 @@ def validate_http_url(raw_url: str, *, allow_private: bool = False) -> str:
     return cleaned
 
 
+def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def get_cors_settings() -> tuple[list[str], str | None]:
+    """Resolve allowed CORS origins and optional regex from CORS_ORIGINS, FRONTEND_URL, and CORS_ORIGIN_REGEX."""
+    raw_origins = os.getenv("CORS_ORIGINS", "").strip()
+    origins: list[str] = []
+    if raw_origins:
+        for item in raw_origins.split(","):
+            cleaned = item.strip()
+            if cleaned == "*":
+                return ["*"], None
+            cleaned = cleaned.rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    else:
+        origins.extend(DEFAULT_CORS_ORIGINS)
+
+    frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    if frontend_url and frontend_url not in origins:
+        origins.append(frontend_url)
+
+    raw_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip()
+    return origins, (raw_regex or None)
+
+
+def _default_database_url() -> str | None:
+    raw = os.getenv("DATABASE_URL", "").strip() or os.getenv("NEON_DATABASE_URL", "").strip()
+    return raw or None
+
+
 class Settings(BaseModel):
     """Centralized application settings loaded from environment variables."""
 
+    model_config = ConfigDict(extra="ignore")
+
     app_name: str = Field(default="Universal Website Screenshot Capture")
-    storage_dir: Path = Field(
-        default_factory=lambda: Path(os.getenv("SCRAPER_STORAGE_DIR", str(DEFAULT_STORAGE_DIR)))
-    )
-    database_path: Path = Field(
-        default_factory=lambda: Path(os.getenv("SCRAPER_DATABASE_PATH", str(DEFAULT_DATABASE_PATH)))
-    )
+    database_url: str | None = Field(default_factory=_default_database_url)
     allow_private_urls: bool = Field(
         default_factory=lambda: os.getenv("SCRAPER_ALLOW_PRIVATE_URLS", "false").lower() in {"1", "true", "yes"}
     )
@@ -222,8 +297,12 @@ class Settings(BaseModel):
     default_enable_pagination: bool = Field(default=False)
     default_max_pagination_pages: int = Field(default=3, ge=1, le=20)
     default_crawl_site: bool = Field(default=False)
-    default_max_crawl_pages: int = Field(default=25, ge=1, le=200)
-    max_concurrent_captures: int = Field(default=2, ge=1, le=10)
+    default_max_crawl_pages: int = Field(default=25, ge=1, le=1000)
+    max_concurrent_captures: int = Field(
+        default_factory=lambda: _int_env("SCRAPER_MAX_CONCURRENT_CAPTURES", 2, minimum=1, maximum=10),
+        ge=1,
+        le=10,
+    )
 
     def resolve_options(self, options: CaptureOptions) -> ResolvedCaptureOptions:
         """Merge user-supplied CaptureOptions with centralized Settings defaults."""
@@ -269,7 +348,7 @@ class CaptureOptions(BaseModel):
         default=None,
         description="Follow same-site links from the start URL and capture a full-page screenshot of every page found.",
     )
-    max_crawl_pages: int | None = Field(default=None, ge=1, le=200)
+    max_crawl_pages: int | None = Field(default=None, ge=1, le=1000)
     capture_viewport: bool = Field(default=True)
     capture_full_page: bool = Field(default=True)
     dismiss_popups: bool = Field(default=True)
@@ -576,16 +655,6 @@ class HealthResponse(BaseModel):
     database_connected: bool
     database_path: str
     storage_dir: str
-
-
-def resolve_screenshot_path(stored_path: str, storage_dir: Path) -> Path:
-    """Resolve either a portable relative path or legacy absolute path to a local Path."""
-    candidate = Path(stored_path)
-    if candidate.is_absolute():
-        return candidate
-    if stored_path.startswith("storage/"):
-        return storage_dir.parent / candidate
-    return storage_dir / candidate
 
 
 def get_settings() -> Settings:

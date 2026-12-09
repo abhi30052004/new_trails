@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import closing, asynccontextmanager
-from pathlib import Path
+from contextlib import asynccontextmanager
+import asyncio
+import logging
+import os
+from pathlib import PurePosixPath
 
+import psycopg
+from psycopg_pool import PoolTimeout
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse, Response
+
+from app.config import get_cors_settings
+from app.object_storage import (
+    close_all_pools,
+    describe_database_target,
+    normalize_object_key,
+)
 
 from .api import (
+    _default_runtime,
     _get_version_by_id,
     _validate_safe_id,
     create_monitor_router,
@@ -35,8 +48,8 @@ ALLOWED_CORS_ORIGINS: list[str] = [
 def _resolve_safe_version_screenshot(
     storage: MonitorStorage,
     version_id: str,
-) -> tuple[Path, int]:
-    """Resolve and strictly confine a stored version screenshot PNG inside storage_dir/targets."""
+) -> tuple[bytes, int]:
+    """Resolve and strictly confine a stored version screenshot PNG inside targets/ in Neon object storage."""
     _validate_safe_id(version_id, "version_id")
     version, _ = _get_version_by_id(storage, version_id)
     if version is None:
@@ -45,22 +58,28 @@ def _resolve_safe_version_screenshot(
             detail=f"Monitor version '{version_id}' not found.",
         )
 
-    storage_root = storage.settings.storage_dir.resolve()
-    targets_root = (storage_root / "targets").resolve()
-    resolved = storage.resolve_artifact_path(version.screenshot_path).resolve()
+    try:
+        key = normalize_object_key(version.screenshot_path)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Screenshot for version '{version_id}' not found.",
+        ) from exc
 
-    if (
-        resolved == targets_root
-        or not resolved.is_relative_to(targets_root)
-        or resolved.suffix.lower() != ".png"
-        or resolved.name != "screenshot.png"
-        or not resolved.is_file()
-    ):
+    key_name = PurePosixPath(key).name
+    if not key.startswith("targets/") or key_name != "screenshot.png":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Screenshot for version '{version_id}' not found.",
         )
-    return resolved, version.version_number
+
+    png_bytes = storage.load_artifact_bytes(key)
+    if not png_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Screenshot for version '{version_id}' not found.",
+        )
+    return png_bytes, version.version_number
 
 
 def create_monitor_app(
@@ -75,8 +94,19 @@ def create_monitor_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        resolved_storage.init_db()
-        yield
+        try:
+            resolved_storage.init_db()
+        except Exception:
+            pass
+        try:
+            yield
+        finally:
+            active_scheduler = scheduler or _default_runtime.scheduler
+            active_service = service or _default_runtime.service
+            active_service.begin_shutdown()
+            await active_scheduler.stop()
+            await active_service.shutdown()
+            close_all_pools()
 
     monitor_app = FastAPI(
         title="Website Change Detection & Monitoring API",
@@ -84,9 +114,27 @@ def create_monitor_app(
         lifespan=lifespan,
     )
 
+    @monitor_app.exception_handler(PoolTimeout)
+    async def _handle_pool_timeout(_request: Request, _exc: PoolTimeout) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database connection pool is busy; please retry shortly."},
+        )
+
+    @monitor_app.exception_handler(psycopg.OperationalError)
+    @monitor_app.exception_handler(psycopg.InterfaceError)
+    async def _handle_db_operational_error(_request: Request, exc: Exception) -> JSONResponse:
+        logging.getLogger(__name__).exception("Neon PostgreSQL connection error: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database connection temporarily unavailable; please retry."},
+        )
+
+    cors_origins, cors_origin_regex = get_cors_settings()
     monitor_app.add_middleware(
         CORSMiddleware,
-        allow_origins=ALLOWED_CORS_ORIGINS,
+        allow_origins=cors_origins,
+        allow_origin_regex=cors_origin_regex,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
@@ -113,16 +161,13 @@ def create_monitor_app(
 
     @monitor_app.get("/api/monitor/health", tags=["change-monitor"])
     async def monitor_health() -> dict[str, object]:
-        """Verify standalone monitor SQLite database connectivity."""
-        resolved_storage.init_db()
-        with closing(resolved_storage._connect()) as conn:
-            row = conn.execute("SELECT 1").fetchone()
-        db_ok = row is not None and row[0] == 1
+        """Verify standalone monitor Neon PostgreSQL connectivity."""
+        db_ok = await asyncio.to_thread(resolved_storage.check_health)
         return {
             "status": "ok" if db_ok else "degraded",
             "database_connected": db_ok,
-            "database_path": resolved_storage.settings.database_path.name,
-            "storage_dir": resolved_storage.settings.storage_dir.name,
+            "database_path": describe_database_target(resolved_storage.settings.database_url),
+            "storage_dir": "neon-object-storage",
         }
 
     @monitor_app.get(
@@ -132,9 +177,10 @@ def create_monitor_app(
     async def serve_monitor_version_screenshot(
         version_id: str,
         download: bool = Query(default=False),
-    ) -> FileResponse:
+    ) -> Response:
         """Safely serve a stored PNG screenshot belonging to a monitoring version."""
-        screenshot_path, version_number = _resolve_safe_version_screenshot(
+        png_bytes, version_number = await asyncio.to_thread(
+            _resolve_safe_version_screenshot,
             resolved_storage,
             version_id,
         )
@@ -147,8 +193,8 @@ def create_monitor_app(
             if download
             else None
         )
-        return FileResponse(
-            path=screenshot_path,
+        return Response(
+            content=png_bytes,
             media_type="image/png",
             headers=headers,
         )
@@ -162,7 +208,7 @@ app = create_monitor_app()
 if __name__ == "__main__":
     uvicorn.run(
         "app.change_monitor.server:app",
-        host=DEFAULT_HOST,
-        port=DEFAULT_PORT,
+        host=os.getenv("MONITOR_HOST", os.getenv("HOST", DEFAULT_HOST)),
+        port=int(os.getenv("MONITOR_PORT", os.getenv("PORT", str(DEFAULT_PORT)))),
         reload=False,
     )
