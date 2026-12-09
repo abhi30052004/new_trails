@@ -20,6 +20,7 @@ from PIL import Image
 import psycopg
 from psycopg_pool import PoolTimeout
 
+from .browser import verify_playwright_runtime
 from .capture import capture_websites
 from .config import (
     CaptureRequest,
@@ -115,6 +116,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
     except Exception:
         logger.exception("Failed to initialize Neon PostgreSQL during startup; health endpoint will report degraded.")
+    await verify_playwright_runtime()
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
     application.state.capture_semaphore_loop = asyncio.get_running_loop()
     monitor_scheduler.start()

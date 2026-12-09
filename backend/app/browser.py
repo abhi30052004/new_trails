@@ -92,6 +92,56 @@ def _configure_playwright_browsers_path() -> str | None:
     return None
 
 
+async def verify_playwright_runtime() -> dict[str, object]:
+    """Check Playwright installation and headless Chromium executable accessibility at startup."""
+    import importlib.metadata
+
+    browsers_path = _configure_playwright_browsers_path()
+    pw_version = importlib.metadata.version("playwright")
+    exe_override = os.getenv("SCRAPER_CHROMIUM_EXECUTABLE_PATH", "").strip() or None
+    pw: Playwright | None = None
+    try:
+        pw = await async_playwright().start()
+        exe_path = exe_override or pw.chromium.executable_path
+        exists = bool(exe_path and os.path.isfile(exe_path))
+        executable = bool(exe_path and os.access(exe_path, os.X_OK))
+        info: dict[str, object] = {
+            "playwright_version": pw_version,
+            "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "executable_path": exe_path,
+            "exists": exists,
+            "executable": executable,
+        }
+        if not exists or not executable:
+            logger.error(
+                "Playwright Chromium unavailable at startup: version=%s browsers_path=%s executable_path=%s exists=%s executable=%s",
+                pw_version,
+                info["browsers_path"],
+                exe_path,
+                exists,
+                executable,
+            )
+        else:
+            logger.info(
+                "Playwright Chromium ready: version=%s browsers_path=%s executable_path=%s",
+                pw_version,
+                info["browsers_path"],
+                exe_path,
+            )
+        return info
+    except Exception as exc:
+        logger.exception("Failed to inspect Playwright Chromium runtime: %s", exc)
+        return {
+            "playwright_version": pw_version,
+            "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "error": str(exc),
+        }
+    finally:
+        if pw is not None:
+            with suppress(Exception):
+                await pw.stop()
+
+
 def _build_desktop_user_agent(browser: Browser) -> str:
     """Build a standard desktop Chrome User-Agent matching the launched browser major version."""
     raw_version = getattr(browser, "version", "") or ""
@@ -176,21 +226,22 @@ class BrowserSession:
         try:
             return await self._playwright.chromium.launch(**launch_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
-            if "Executable doesn't exist" not in str(exc) or executable_path:
-                raise
-            for channel in ("chrome", "msedge"):
-                with suppress(Exception):
-                    return await self._playwright.chromium.launch(
-                        headless=self.headless,
-                        channel=channel,
-                        args=launch_args or None,
-                        handle_sigint=self.handle_signals,
-                        handle_sigterm=self.handle_signals,
-                        handle_sighup=self.handle_signals,
-                    )
-            logger.error(
-                "Playwright Chromium executable missing (PLAYWRIGHT_BROWSERS_PATH=%r): %s",
+            if "Executable doesn't exist" in str(exc) and not executable_path:
+                for channel in ("chrome", "msedge"):
+                    with suppress(Exception):
+                        return await self._playwright.chromium.launch(
+                            headless=self.headless,
+                            channel=channel,
+                            args=launch_args or None,
+                            handle_sigint=self.handle_signals,
+                            handle_sigterm=self.handle_signals,
+                            handle_sighup=self.handle_signals,
+                        )
+            logger.exception(
+                "Playwright Chromium launch failed (PLAYWRIGHT_BROWSERS_PATH=%r, executable_path=%r, headless=%s): %s",
                 os.getenv("PLAYWRIGHT_BROWSERS_PATH"),
+                executable_path,
+                self.headless,
                 exc,
             )
             raise
