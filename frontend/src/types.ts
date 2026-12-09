@@ -365,7 +365,7 @@ export interface MonitorDeleteResponse {
 
 export type SiteStatus = "registered" | "discovering" | "completed" | "failed";
 export type PageDiscoveryStatus = "discovered" | "failed";
-export type MonitoringScope = "same_domain" | "include_subdomains" | "path_prefix";
+export type MonitoringScope = "same_domain" | "subdomains" | "include_subdomains" | "path_prefix";
 export type PageCategory =
   | "Homepage"
   | "Category Page"

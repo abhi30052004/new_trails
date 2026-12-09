@@ -911,7 +911,7 @@ def _is_url_in_scope(
     base_host = (base_parsed.hostname or "").lower()
     if not cand_host or not base_host:
         return False
-    allow_sub = monitoring_scope == "subdomains"
+    allow_sub = monitoring_scope in {"subdomains", "include_subdomains"}
     if not is_same_site(cand_host, base_host, allow_subdomains=allow_sub):
         return False
     if monitoring_scope == "path_prefix":
@@ -1299,7 +1299,7 @@ async def _discover_site_with_playwright(
     max_pages: int,
     settings: MonitorSettings,
     allow_private_urls: bool,
-    crawl_depth: int = 3,
+    crawl_depth: int = 6,
     monitoring_scope: MonitoringScope = "same_domain",
     sitemap_url: str | None = None,
     query_param_rules: dict[str, Any] | None = None,
@@ -1637,7 +1637,7 @@ def _run_discovery_in_proactor(
     max_pages: int,
     settings: MonitorSettings,
     allow_private_urls: bool,
-    crawl_depth: int = 3,
+    crawl_depth: int = 6,
     monitoring_scope: MonitoringScope = "same_domain",
     sitemap_url: str | None = None,
     query_param_rules: dict[str, Any] | None = None,

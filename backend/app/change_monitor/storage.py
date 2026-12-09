@@ -49,6 +49,15 @@ ScanRunStatus = Literal["running", "completed", "failed"]
 ScanOutcomeStatus = Literal["running", "initial_baseline", "changed", "no_changes", "failed"]
 ScanPageStatus = Literal["changed", "unchanged", "failed", "baseline"]
 MonitoringScope = Literal["same_domain", "subdomains", "path_prefix"]
+
+
+def _normalize_monitoring_scope_input(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned == "include_subdomains":
+            return "subdomains"
+        return cleaned
+    return value
 PageCategory = Literal[
     "Homepage",
     "Category Page",
@@ -336,10 +345,17 @@ class SiteRegisterRequest(BaseModel):
     url: str
     name: str | None = None
     sitemap_url: str | None = None
-    crawl_depth: int = Field(default=3, ge=0, le=10)
+    crawl_depth: int = Field(default=6, ge=0, le=10)
     max_pages: int = Field(default=25, ge=1, le=1000)
     monitor_interval_seconds: int = Field(default=40, ge=1)
     monitoring_scope: MonitoringScope = "same_domain"
+
+    @field_validator("monitoring_scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: Any) -> Any:
+        if value is None:
+            return "same_domain"
+        return _normalize_monitoring_scope_input(value)
     query_param_rules: dict[str, Any] = Field(
         default_factory=lambda: {"mode": "default", "params": []}
     )
@@ -384,6 +400,11 @@ class SiteConfigUpdateRequest(BaseModel):
     discover_api_endpoints: bool | None = None
     auth_config: dict[str, Any] | None = None
 
+    @field_validator("monitoring_scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: Any) -> Any:
+        return _normalize_monitoring_scope_input(value)
+
 
 class RegisteredSite(BaseModel):
     """Persisted registered website and its discovery summary."""
@@ -394,7 +415,7 @@ class RegisteredSite(BaseModel):
     domain: str
     status: SiteStatus
     sitemap_url: str | None = None
-    crawl_depth: int = 3
+    crawl_depth: int = 6
     max_pages: int
     monitor_interval_seconds: int
     monitoring_scope: MonitoringScope = "same_domain"
@@ -450,6 +471,11 @@ class SiteDiscoveryRequest(BaseModel):
     discover_api_endpoints: bool | None = None
     register_for_monitoring: bool = True
     background: bool = False
+
+    @field_validator("monitoring_scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: Any) -> Any:
+        return _normalize_monitoring_scope_input(value)
 
 
 class SiteDiscoveryStatus(BaseModel):
@@ -633,6 +659,11 @@ class ScanStartRequest(BaseModel):
     compare_against: ScanCompareMode = "previous_scan"
     include_summary: bool = True
     include_screenshots: bool = True
+
+    @field_validator("monitoring_scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: Any) -> Any:
+        return _normalize_monitoring_scope_input(value)
 
     @field_validator("url")
     @classmethod
@@ -854,7 +885,7 @@ CREATE TABLE IF NOT EXISTS registered_sites (
     domain TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'registered',
     sitemap_url TEXT,
-    crawl_depth INTEGER NOT NULL DEFAULT 3,
+    crawl_depth INTEGER NOT NULL DEFAULT 6,
     max_pages INTEGER NOT NULL DEFAULT 25,
     monitor_interval_seconds INTEGER NOT NULL DEFAULT 40,
     monitoring_scope TEXT NOT NULL DEFAULT 'same_domain',
@@ -1194,7 +1225,7 @@ class MonitorStorage:
                 ("monitor_targets", "active_baseline_version", "INTEGER"),
                 ("monitor_targets", "priority", "TEXT NOT NULL DEFAULT 'medium'"),
                 ("registered_sites", "sitemap_url", "TEXT"),
-                ("registered_sites", "crawl_depth", "INTEGER NOT NULL DEFAULT 3"),
+                ("registered_sites", "crawl_depth", "INTEGER NOT NULL DEFAULT 6"),
                 ("registered_sites", "monitoring_scope", "TEXT NOT NULL DEFAULT 'same_domain'"),
                 (
                     "registered_sites",
@@ -2038,7 +2069,7 @@ class MonitorStorage:
             domain=row["domain"],
             status=row["status"],
             sitemap_url=row["sitemap_url"] if "sitemap_url" in keys else None,
-            crawl_depth=int(row["crawl_depth"]) if "crawl_depth" in keys and row["crawl_depth"] is not None else 3,
+            crawl_depth=int(row["crawl_depth"]) if "crawl_depth" in keys and row["crawl_depth"] is not None else 6,
             max_pages=int(row["max_pages"]),
             monitor_interval_seconds=int(row["monitor_interval_seconds"]),
             monitoring_scope=(

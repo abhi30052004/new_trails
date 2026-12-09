@@ -179,6 +179,14 @@ function formatEvidenceAvailability(page: ScanPageResultRecord): string {
 // Left Panel A: New Scan Form
 // ---------------------------------------------------------------------------
 
+const DEFAULT_CRAWL_DEPTH = 6;
+const DEFAULT_MONITORING_SCOPE: MonitoringScope = "same_domain";
+
+function normalizeMonitoringScope(scope: MonitoringScope | null | undefined): MonitoringScope {
+  if (!scope) return DEFAULT_MONITORING_SCOPE;
+  return scope === "include_subdomains" ? "subdomains" : scope;
+}
+
 export function NewScanPanel({
   sites,
   selectedSite,
@@ -197,29 +205,43 @@ export function NewScanPanel({
   const [url, setUrl] = useState("");
   const [maxPages, setMaxPages] = useState(10);
   const [showSettings, setShowSettings] = useState(false);
-  const [crawlDepth, setCrawlDepth] = useState(2);
+  const [crawlDepth, setCrawlDepth] = useState(DEFAULT_CRAWL_DEPTH);
   const [sitemapUrl, setSitemapUrl] = useState("");
-  const [monitoringScope, setMonitoringScope] = useState<MonitoringScope>("same_domain");
+  const [monitoringScope, setMonitoringScope] = useState<MonitoringScope>(DEFAULT_MONITORING_SCOPE);
   const [discoverApiEndpoints, setDiscoverApiEndpoints] = useState(false);
 
   useEffect(() => {
     if (resetKey > 0) {
       setUrl("");
       setMaxPages(10);
-      setCrawlDepth(2);
+      setCrawlDepth(DEFAULT_CRAWL_DEPTH);
       setSitemapUrl("");
-      setMonitoringScope("same_domain");
+      setMonitoringScope(DEFAULT_MONITORING_SCOPE);
       setDiscoverApiEndpoints(false);
     }
   }, [resetKey]);
 
+  const prevSelectedSiteIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!selectedSite) return;
+    if (!selectedSite) {
+      if (prevSelectedSiteIdRef.current !== null) {
+        setUrl("");
+        setMaxPages(10);
+        setCrawlDepth(DEFAULT_CRAWL_DEPTH);
+        setSitemapUrl("");
+        setMonitoringScope(DEFAULT_MONITORING_SCOPE);
+        setDiscoverApiEndpoints(false);
+      }
+      prevSelectedSiteIdRef.current = null;
+      return;
+    }
+    prevSelectedSiteIdRef.current = selectedSite.site_id;
     setUrl(selectedSite.base_url);
     setMaxPages(selectedSite.max_pages || 10);
-    setCrawlDepth(selectedSite.crawl_depth ?? 2);
+    setCrawlDepth(selectedSite.crawl_depth ?? DEFAULT_CRAWL_DEPTH);
     setSitemapUrl(selectedSite.sitemap_url ?? "");
-    setMonitoringScope(selectedSite.monitoring_scope ?? "same_domain");
+    setMonitoringScope(normalizeMonitoringScope(selectedSite.monitoring_scope));
     setDiscoverApiEndpoints(Boolean(selectedSite.discover_api_endpoints));
   }, [selectedSite]);
 
@@ -319,9 +341,9 @@ export function NewScanPanel({
                   id="scan-crawl-depth"
                   type="number"
                   min={0}
-                  max={6}
+                  max={10}
                   value={crawlDepth}
-                  onChange={(e) => setCrawlDepth(Math.max(0, Math.min(6, Number(e.target.value) || 0)))}
+                  onChange={(e) => setCrawlDepth(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
                   className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
                 />
               </div>
@@ -331,13 +353,13 @@ export function NewScanPanel({
                 </label>
                 <select
                   id="scan-scope"
-                  value={monitoringScope}
+                  value={monitoringScope === "include_subdomains" ? "subdomains" : monitoringScope}
                   onChange={(e) => setMonitoringScope(e.target.value as MonitoringScope)}
                   className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
                 >
-                  <option value="same_domain">Same domain</option>
-                  <option value="include_subdomains">Include subdomains</option>
-                  <option value="path_prefix">Path prefix</option>
+                  <option value="same_domain">Same Domain</option>
+                  <option value="subdomains">Include Subdomains</option>
+                  <option value="path_prefix">Path Prefix</option>
                 </select>
               </div>
             </div>
@@ -445,7 +467,7 @@ export function RegisteredSitesPanel({
               <button
                 type="button"
                 onClick={() => onSelectSite(active ? null : site.site_id)}
-                title={`${site.base_url} · depth ${site.crawl_depth ?? 2} · ${site.monitoring_scope ?? "same_domain"}`}
+                title={`${site.base_url} · depth ${site.crawl_depth ?? DEFAULT_CRAWL_DEPTH} · ${site.monitoring_scope ?? DEFAULT_MONITORING_SCOPE}`}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                   active
                     ? "bg-teal-600 text-white shadow-sm"

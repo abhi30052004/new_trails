@@ -442,7 +442,7 @@ export default function App() {
       max_pages: site.max_pages || 10,
       include_summary: true,
       include_screenshots: true,
-      crawl_depth: site.crawl_depth ?? 2,
+      crawl_depth: site.crawl_depth ?? 6,
       sitemap_url: site.sitemap_url ?? null,
       monitoring_scope: site.monitoring_scope ?? "same_domain",
       discover_api_endpoints: Boolean(site.discover_api_endpoints),

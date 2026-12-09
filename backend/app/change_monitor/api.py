@@ -1642,7 +1642,7 @@ def create_site_router(
                     SiteRegisterRequest(
                         url=norm_url,
                         sitemap_url=payload.sitemap_url,
-                        crawl_depth=payload.crawl_depth if payload.crawl_depth is not None else 3,
+                        crawl_depth=payload.crawl_depth if payload.crawl_depth is not None else 6,
                         max_pages=payload.max_pages,
                         monitor_interval_seconds=(
                             payload.monitor_interval_seconds
