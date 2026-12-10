@@ -83,9 +83,9 @@ export function isAbortError(err: unknown): boolean {
 const DEFAULT_GET_TIMEOUT_MS = 35000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 120000;
 const COLD_START_RETRY_STATUSES = new Set([502, 503, 504]);
-const MAX_GET_COLD_START_RETRIES = 2;
-const MAX_GET_NETWORK_RETRIES = 1;
-const COLD_START_RETRY_DELAYS_MS = [1500, 3000];
+const MAX_GET_COLD_START_RETRIES = 1;
+const MAX_GET_NETWORK_RETRIES = 0;
+const COLD_START_RETRY_DELAYS_MS = [2500];
 
 interface InflightEntry<T> {
   promise: Promise<T>;

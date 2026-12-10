@@ -39,9 +39,16 @@ import type {
 const INVENTORY_PAGE_LIMIT = 15;
 const ACTIVE_SCAN_POLL_MS = 3000;
 const BACKGROUND_QUEUE_POLL_MS = 5000;
+const RECOVERY_BASE_POLL_MS = 5000;
 const MAX_BACKOFF_MS = 60000;
-const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 const SEARCH_DEBOUNCE_MS = 250;
+
+function formatBackendError(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  return "Backend service is temporarily unavailable (502 / network error).";
+}
 
 export default function App() {
   const [scans, setScans] = useState<ScanRunRecord[]>([]);
@@ -66,6 +73,7 @@ export default function App() {
   const [submittingScan, setSubmittingScan] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [backendConnected, setBackendConnected] = useState<boolean>(true);
+  const [backendError, setBackendError] = useState<string | null>(null);
   const [pollEpoch, setPollEpoch] = useState(0);
   const [lightboxState, setLightboxState] = useState<{
     page: ScanPageResultRecord;
@@ -102,23 +110,36 @@ export default function App() {
 
   const checkBackendHealth = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
     try {
+      let healthFailure: unknown = null;
       const [h, mh] = await Promise.all([
         fetchHealth({ signal }).catch((err) => {
           if (isAbortError(err)) throw err;
+          healthFailure = err;
           return null;
         }),
         fetchMonitorHealth({ signal }).catch((err) => {
           if (isAbortError(err)) throw err;
+          if (!healthFailure) healthFailure = err;
           return null;
         }),
       ]);
       if (!mountedRef.current || signal?.aborted) return false;
       const ok = Boolean(h?.database_connected && mh?.database_connected);
       setBackendConnected(ok);
+      if (ok) {
+        setBackendError(null);
+      } else if (healthFailure) {
+        setBackendError(formatBackendError(healthFailure));
+      } else {
+        setBackendError("Backend database readiness check reported degraded status.");
+      }
       return ok;
     } catch (err) {
       if (isAbortError(err)) return false;
-      if (mountedRef.current) setBackendConnected(false);
+      if (mountedRef.current) {
+        setBackendConnected(false);
+        setBackendError(formatBackendError(err));
+      }
       return false;
     }
   }, []);
@@ -138,6 +159,7 @@ export default function App() {
         ]);
         if (!mountedRef.current || signal?.aborted) return true;
         setBackendConnected(true);
+        setBackendError(null);
         setScans(scansRes.scans);
         setSites(sitesRes.sites);
         if (queueRes !== null) {
@@ -155,6 +177,7 @@ export default function App() {
         if (isAbortError(err)) return true;
         if (mountedRef.current) {
           setBackendConnected(false);
+          setBackendError(formatBackendError(err));
         }
         return false;
       } finally {
@@ -294,9 +317,15 @@ export default function App() {
   const anyScanRunningRef = useRef(anyScanRunning);
   anyScanRunningRef.current = anyScanRunning;
 
-  // Sequential, visibility-aware polling with AbortController and exponential backoff
+  const checkBackendHealthRef = useRef(checkBackendHealth);
+  checkBackendHealthRef.current = checkBackendHealth;
+  const backendConnectedRef = useRef(backendConnected);
+  backendConnectedRef.current = backendConnected;
+
+  // Sequential, visibility-aware polling with exponential backoff and automatic recovery
   useEffect(() => {
-    if (!isPollingActive) {
+    const shouldPoll = isPollingActive || !backendConnected;
+    if (!shouldPoll) {
       return;
     }
 
@@ -304,7 +333,7 @@ export default function App() {
     let timerId: number | null = null;
     let activeController: AbortController | null = null;
     let inFlight = false;
-    let failures = 0;
+    let failures = backendConnected ? 0 : 1;
 
     const clearTimer = () => {
       if (timerId !== null) {
@@ -321,15 +350,35 @@ export default function App() {
       }, delayMs);
     };
 
+    const nextBackoffMs = (failureCount: number) => {
+      const baseMs = backendConnectedRef.current
+        ? anyScanRunningRef.current
+          ? ACTIVE_SCAN_POLL_MS
+          : BACKGROUND_QUEUE_POLL_MS
+        : RECOVERY_BASE_POLL_MS;
+      return Math.min(MAX_BACKOFF_MS, baseMs * 2 ** Math.max(0, failureCount - 1));
+    };
+
     const runTick = async () => {
       if (cancelled || document.hidden || inFlight) return;
-      if (failures >= MAX_CONSECUTIVE_POLL_FAILURES) return;
 
       inFlight = true;
       activeController = new AbortController();
       const { signal } = activeController;
 
       try {
+        // When offline, probe health only (avoid spamming 5 endpoints during a 502 recovery)
+        if (!backendConnectedRef.current) {
+          const recovered = await checkBackendHealthRef.current(signal);
+          if (cancelled || signal.aborted) return;
+          if (!recovered) {
+            failures += 1;
+            scheduleNext(nextBackoffMs(failures));
+            return;
+          }
+          failures = 0;
+        }
+
         const currentScanId = selectedScanIdRef.current;
         const currentDetail = selectedScanRef.current;
         const shouldPollDetail =
@@ -338,8 +387,15 @@ export default function App() {
             currentDetail.scan_id !== currentScanId ||
             currentDetail.status === "running");
 
-        const results = await Promise.all([
-          loadScansAndSitesRef.current(signal),
+        const listOk = await loadScansAndSitesRef.current(signal);
+        if (cancelled || signal.aborted) return;
+        if (!listOk) {
+          failures += 1;
+          scheduleNext(nextBackoffMs(failures));
+          return;
+        }
+
+        const [invOk, detailOk] = await Promise.all([
           loadInventoryRef.current(signal, { silent: true }),
           shouldPollDetail && currentScanId
             ? loadSelectedDetailRef.current(currentScanId, signal)
@@ -347,8 +403,7 @@ export default function App() {
         ]);
         if (cancelled || signal.aborted) return;
 
-        const allOk = results.every(Boolean);
-        if (allOk) {
+        if (invOk && detailOk) {
           failures = 0;
           const baseMs = anyScanRunningRef.current
             ? ACTIVE_SCAN_POLL_MS
@@ -356,13 +411,7 @@ export default function App() {
           scheduleNext(baseMs);
         } else {
           failures += 1;
-          if (failures < MAX_CONSECUTIVE_POLL_FAILURES) {
-            const baseMs = anyScanRunningRef.current
-              ? ACTIVE_SCAN_POLL_MS
-              : BACKGROUND_QUEUE_POLL_MS;
-            const backoffMs = Math.min(MAX_BACKOFF_MS, baseMs * 2 ** (failures - 1));
-            scheduleNext(backoffMs);
-          }
+          scheduleNext(nextBackoffMs(failures));
         }
       } finally {
         inFlight = false;
@@ -374,15 +423,17 @@ export default function App() {
       if (document.hidden) {
         clearTimer();
         activeController?.abort();
-      } else if (!inFlight && failures < MAX_CONSECUTIVE_POLL_FAILURES) {
+      } else if (!inFlight) {
         void runTick();
       }
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    const initialDelay = anyScanRunning
-      ? ACTIVE_SCAN_POLL_MS
-      : BACKGROUND_QUEUE_POLL_MS;
+    const initialDelay = !backendConnected
+      ? RECOVERY_BASE_POLL_MS
+      : anyScanRunning
+        ? ACTIVE_SCAN_POLL_MS
+        : BACKGROUND_QUEUE_POLL_MS;
     if (!document.hidden) {
       scheduleNext(initialDelay);
     }
@@ -393,7 +444,7 @@ export default function App() {
       activeController?.abort();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [isPollingActive, pollEpoch]);
+  }, [isPollingActive, backendConnected, pollEpoch]);
 
   const handleManualRefresh = useCallback(() => {
     actionControllerRef.current?.abort();
@@ -551,6 +602,27 @@ export default function App() {
 
       {/* Responsive Two-Column Workspace */}
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        {!backendConnected && backendError && (
+          <div
+            role="alert"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          >
+            <div>
+              <span className="font-semibold">Backend temporarily unavailable:</span>{" "}
+              <span>{backendError}</span>{" "}
+              <span className="text-xs text-rose-700">
+                (Retrying automatically with exponential backoff.)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              className="rounded-lg border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100"
+            >
+              Retry Now
+            </button>
+          </div>
+        )}
         <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
           {/* Left Panel: New Scan, Registered Websites, Queue Status & Scan History */}
           <aside className="space-y-4 lg:col-span-4 lg:sticky lg:top-20">

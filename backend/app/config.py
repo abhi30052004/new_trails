@@ -322,7 +322,7 @@ class Settings(BaseModel):
     default_crawl_site: bool = Field(default=False)
     default_max_crawl_pages: int = Field(default=25, ge=1, le=1000)
     max_concurrent_captures: int = Field(
-        default_factory=lambda: _int_env("SCRAPER_MAX_CONCURRENT_CAPTURES", 2, minimum=1, maximum=10),
+        default_factory=lambda: _int_env("SCRAPER_MAX_CONCURRENT_CAPTURES", 1, minimum=1, maximum=10),
         ge=1,
         le=10,
     )

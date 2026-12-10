@@ -158,7 +158,7 @@ class MonitorSettings(BaseModel):
     default_wait_after_load_ms: int = Field(default=1500, ge=0, le=30000)
     discovery_max_attempts: int = Field(default=2, ge=1, le=2)
     max_concurrent_checks: int = Field(
-        default_factory=lambda: _int_env("CHANGE_MONITOR_MAX_CONCURRENT_CHECKS", 2, minimum=1, maximum=10),
+        default_factory=lambda: _int_env("CHANGE_MONITOR_MAX_CONCURRENT_CHECKS", 1, minimum=1, maximum=10),
         ge=1,
         le=10,
     )

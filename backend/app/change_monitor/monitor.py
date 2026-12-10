@@ -799,7 +799,8 @@ async def _capture_and_evaluate_with_playwright(
                     if resources_changed:
                         tier1 = "visual_only"
                     elif force_visual_check and baseline_png is not None:
-                        ssim_chk, ratio_chk, regions_chk, _ = analyze_visual_diff(
+                        ssim_chk, ratio_chk, regions_chk, _ = await asyncio.to_thread(
+                            analyze_visual_diff,
                             baseline_png,
                             initial_state.screenshot_bytes,
                             settings=settings,
@@ -1792,7 +1793,13 @@ class ChangeMonitorService:
         return sem
 
     def get_discovery_semaphore(self) -> asyncio.Semaphore:
-        """Return the shared site-discovery semaphore bound to the active event loop."""
+        """Return the shared site-discovery semaphore bound to the active event loop.
+
+        When max_concurrent_checks is 1 (e.g., 512MB containers), share the check semaphore
+        so discovery and scheduled/manual checks never launch concurrent Chromium instances.
+        """
+        if self.settings.max_concurrent_checks <= 1:
+            return self.get_check_semaphore()
         loop_id = id(asyncio.get_running_loop())
         sem = self._discovery_semaphores.get(loop_id)
         if sem is None:

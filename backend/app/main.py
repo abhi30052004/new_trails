@@ -253,6 +253,12 @@ async def root_status() -> dict[str, str]:
     return {"status": "ok", "service": "website-change-monitor-api"}
 
 
+@app.get("/health", tags=["health"])
+async def liveness_health() -> dict[str, str]:
+    """Lightweight process liveness probe (no database or browser operations)."""
+    return {"status": "ok", "service": "website-monitor"}
+
+
 @app.get("/healthz", response_model=HealthResponse, tags=["health"])
 async def healthz(
     request: Request,
