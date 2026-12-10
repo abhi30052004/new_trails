@@ -73,18 +73,58 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 HOST_VALIDATION_CACHE_TTL_S = 60.0
 HOST_VALIDATION_CACHE_MAX_ENTRIES = 512
 
+_LAST_PLAYWRIGHT_RUNTIME_STATUS: dict[str, object] = {
+    "checked": False,
+    "available": False,
+}
+
+
+def get_playwright_runtime_status() -> dict[str, object]:
+    """Return the most recent FastAPI startup Playwright verification snapshot."""
+    return dict(_LAST_PLAYWRIGHT_RUNTIME_STATUS)
+
+
+def get_chromium_launch_args() -> list[str]:
+    """Return container-safe Chromium launch flags, respecting SCRAPER_CHROMIUM_ARGS."""
+    raw_args = os.getenv("SCRAPER_CHROMIUM_ARGS", "").strip()
+    if raw_args:
+        return shlex.split(raw_args)
+    if sys.platform.startswith("linux"):
+        return [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--mute-audio",
+            "--no-first-run",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+        ]
+    return []
+
 
 def _configure_playwright_browsers_path() -> str | None:
     """Resolve PLAYWRIGHT_BROWSERS_PATH dynamically without hardcoding browser revisions.
 
-    Respects an already configured PLAYWRIGHT_BROWSERS_PATH (e.g. /ms-playwright in Docker or 0).
-    Falls back to a project-local .playwright directory or package-local .local-browsers when present.
+    Respects an already configured PLAYWRIGHT_BROWSERS_PATH (e.g. /opt/render/project/src/.playwright-browsers,
+    /ms-playwright in Docker, or 0). Falls back to a project-local .playwright-browsers/.playwright
+    directory or package-local .local-browsers when present.
     """
     configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if configured:
         return configured
 
-    for candidate in (BACKEND_DIR / ".playwright", BACKEND_DIR.parent / ".playwright"):
+    for candidate in (
+        BACKEND_DIR / ".playwright-browsers",
+        BACKEND_DIR.parent / ".playwright-browsers",
+        BACKEND_DIR / ".playwright",
+        BACKEND_DIR.parent / ".playwright",
+    ):
         if candidate.is_dir():
             resolved = str(candidate)
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = resolved
@@ -129,63 +169,189 @@ def resolve_playwright_cache_dir(executable_path: str | None = None) -> str:
 
 
 async def verify_playwright_runtime() -> dict[str, object]:
-    """Check Playwright installation and Chromium executable accessibility at startup."""
+    """Verify Playwright paths and run a real headless Chromium launch against https://example.com."""
+    global _LAST_PLAYWRIGHT_RUNTIME_STATUS
     import importlib.metadata
 
     browsers_path = _configure_playwright_browsers_path()
-    pw_version = importlib.metadata.version("playwright")
+    configured_env = browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)"
+    cwd = os.getcwd()
+    try:
+        pw_version = importlib.metadata.version("playwright")
+    except Exception:
+        pw_version = "unknown"
+
     exe_override = os.getenv("SCRAPER_CHROMIUM_EXECUTABLE_PATH", "").strip() or None
     pw: Playwright | None = None
     try:
         pw = await async_playwright().start()
         exe_path = exe_override or pw.chromium.executable_path
         cache_dir = resolve_playwright_cache_dir(exe_path)
-        exists = bool(exe_path and os.path.isfile(exe_path))
-        executable = bool(exe_path and os.access(exe_path, os.X_OK))
-        headless_shell_dirs = (
-            [p.name for p in sorted(Path(cache_dir).glob("chromium_headless_shell-*"))]
-            if Path(cache_dir).is_dir()
+        cache_path = Path(cache_dir)
+        exe_exists = bool(exe_path and os.path.isfile(exe_path))
+        exe_accessible = bool(exe_exists and os.access(exe_path, os.X_OK))
+        chromium_dirs = (
+            [p.name for p in sorted(cache_path.glob("chromium-*")) if p.is_dir()]
+            if cache_path.is_dir()
             else []
         )
+        headless_shell_dirs = (
+            [p.name for p in sorted(cache_path.glob("chromium_headless_shell-*")) if p.is_dir()]
+            if cache_path.is_dir()
+            else []
+        )
+        headless_shell_exists = bool(headless_shell_dirs)
+
+        launch_ok = False
+        browser_closed = False
+        chromium_version: str | None = None
+        example_title: str | None = None
+        error_detail: str | None = None
+
+        if not exe_exists or not exe_accessible:
+            launch_result = (
+                f"FAILED (executable missing or not executable at {exe_path!r})"
+            )
+            error_detail = launch_result
+        else:
+            browser: Browser | None = None
+            context: BrowserContext | None = None
+            try:
+                launch_kwargs: dict[str, object] = {
+                    "headless": True,
+                    "handle_sigint": False,
+                    "handle_sigterm": False,
+                    "handle_sighup": False,
+                }
+                launch_args = get_chromium_launch_args()
+                if launch_args:
+                    launch_kwargs["args"] = launch_args
+                if exe_override:
+                    launch_kwargs["executable_path"] = exe_override
+
+                browser = await pw.chromium.launch(**launch_kwargs)  # type: ignore[arg-type]
+                chromium_version = browser.version
+                context = await browser.new_context(viewport={"width": 1280, "height": 720})
+                page = await context.new_page()
+                await page.goto(
+                    "https://example.com",
+                    wait_until="domcontentloaded",
+                    timeout=10000,
+                )
+                example_title = await page.title()
+                await context.close()
+                context = None
+                await browser.close()
+                browser = None
+                browser_closed = True
+                launch_ok = True
+                launch_result = (
+                    f"SUCCESS (chromium={chromium_version}, title={example_title!r}, closed=True)"
+                )
+            except Exception as exc:
+                launch_ok = False
+                error_detail = f"{type(exc).__name__}: {exc}"
+                launch_result = f"FAILED ({error_detail})"
+            finally:
+                if context is not None:
+                    with suppress(Exception):
+                        await context.close()
+                if browser is not None:
+                    with suppress(Exception):
+                        await browser.close()
+                        browser_closed = True
+
+        available = bool(exe_exists and exe_accessible and launch_ok and browser_closed)
         info: dict[str, object] = {
+            "checked": True,
+            "available": available,
+            "cwd": cwd,
             "playwright_version": pw_version,
-            "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "browsers_path": configured_env,
             "cache_dir": cache_dir,
             "executable_path": exe_path,
-            "exists": exists,
-            "executable": executable,
+            "executable_exists": exe_exists,
+            "executable_accessible": exe_accessible,
+            "chromium_dirs": chromium_dirs,
             "headless_shell_dirs": headless_shell_dirs,
+            "headless_shell_exists": headless_shell_exists,
+            "chromium_version": chromium_version,
+            "launch_ok": launch_ok,
+            "launch_result": launch_result,
+            "test_url": "https://example.com",
+            "test_page_title": example_title,
+            "browser_closed": browser_closed,
         }
-        if not exists or not executable:
+        if error_detail:
+            info["error"] = error_detail
+
+        if not available:
             logger.error(
-                "Playwright Chromium unavailable at startup: version=%s browsers_path=%s cache_dir=%s executable_path=%s exists=%s executable=%s headless_shell_dirs=%s",
+                "Playwright startup verification FAILED (browser_available=False): "
+                "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s cache_dir=%s "
+                "executable_path=%s executable_exists=%s executable_accessible=%s "
+                "headless_shell_exists=%s headless_shell_dirs=%s launch_result=%s",
                 pw_version,
-                info["browsers_path"],
+                configured_env,
+                cwd,
                 cache_dir,
                 exe_path,
-                exists,
-                executable,
+                exe_exists,
+                exe_accessible,
+                headless_shell_exists,
                 headless_shell_dirs,
+                launch_result,
             )
         else:
             logger.info(
-                "Playwright Chromium ready: version=%s browsers_path=%s cache_dir=%s executable_path=%s exists=%s headless_shell_dirs=%s",
+                "Playwright startup verification PASSED (browser_available=True): "
+                "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s cache_dir=%s "
+                "executable_path=%s executable_exists=%s headless_shell_exists=%s "
+                "headless_shell_dirs=%s launch_result=%s test_page_title=%r",
                 pw_version,
-                info["browsers_path"],
+                configured_env,
+                cwd,
                 cache_dir,
                 exe_path,
-                exists,
+                exe_exists,
+                headless_shell_exists,
                 headless_shell_dirs,
+                launch_result,
+                example_title,
             )
+        _LAST_PLAYWRIGHT_RUNTIME_STATUS = dict(info)
         return info
     except Exception as exc:
-        logger.exception("Failed to inspect Playwright Chromium runtime: %s", exc)
-        return {
+        launch_result = f"FAILED ({type(exc).__name__}: {exc})"
+        logger.exception(
+            "Playwright startup verification FAILED (browser_available=False): "
+            "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s error=%s",
+            pw_version,
+            configured_env,
+            cwd,
+            exc,
+        )
+        info = {
+            "checked": True,
+            "available": False,
+            "cwd": cwd,
             "playwright_version": pw_version,
-            "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "browsers_path": configured_env,
             "cache_dir": resolve_playwright_cache_dir(),
+            "executable_path": exe_override,
+            "executable_exists": False,
+            "executable_accessible": False,
+            "headless_shell_dirs": [],
+            "headless_shell_exists": False,
+            "launch_ok": False,
+            "launch_result": launch_result,
+            "test_url": "https://example.com",
+            "test_page_title": None,
+            "browser_closed": False,
             "error": str(exc),
         }
+        _LAST_PLAYWRIGHT_RUNTIME_STATUS = dict(info)
+        return info
     finally:
         if pw is not None:
             with suppress(Exception):
@@ -239,27 +405,7 @@ class BrowserSession:
     async def _launch_browser(self) -> Browser:
         """Launch Playwright Chromium with container-safe flags and explicit failure diagnostics."""
         assert self._playwright is not None
-        raw_args = os.getenv("SCRAPER_CHROMIUM_ARGS", "").strip()
-        if raw_args:
-            launch_args = shlex.split(raw_args)
-        elif sys.platform.startswith("linux"):
-            launch_args = [
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-sync",
-                "--metrics-recording-only",
-                "--mute-audio",
-                "--no-first-run",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-            ]
-        else:
-            launch_args = []
+        launch_args = get_chromium_launch_args()
 
         executable_path = os.getenv("SCRAPER_CHROMIUM_EXECUTABLE_PATH", "").strip() or None
         launch_kwargs: dict[str, object] = {

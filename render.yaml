@@ -3,15 +3,15 @@ services:
     name: website-change-monitor-api
     runtime: python
     rootDir: backend
-    buildCommand: pip install -r requirements.txt && python -m playwright install --with-deps chromium && python -m playwright install --list && python verify_playwright.py
-    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    buildCommand: pip install -r requirements.txt && python -m playwright install chromium && python -m playwright install --list && python verify_playwright.py
+    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: "10000"
-      # Keep Playwright Chromium & headless-shell binaries inside the virtualenv for build & runtime parity
+      # Persist Chromium & headless-shell binaries inside the deployed Render application artifact
       - key: PLAYWRIGHT_BROWSERS_PATH
-        value: "0"
+        value: /opt/render/project/src/.playwright-browsers
       # Paste your Neon PostgreSQL connection string in the Render dashboard
       - key: DATABASE_URL
         sync: false

@@ -20,7 +20,7 @@ from PIL import Image
 import psycopg
 from psycopg_pool import PoolTimeout
 
-from .browser import verify_playwright_runtime
+from .browser import get_playwright_runtime_status, verify_playwright_runtime
 from .capture import capture_websites
 from .config import (
     CaptureRequest,
@@ -116,7 +116,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
     except Exception:
         logger.exception("Failed to initialize Neon PostgreSQL during startup; health endpoint will report degraded.")
-    await verify_playwright_runtime()
+    application.state.playwright_runtime = await verify_playwright_runtime()
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
     application.state.capture_semaphore_loop = asyncio.get_running_loop()
     monitor_scheduler.start()
@@ -247,9 +247,12 @@ async def root_status() -> dict[str, str]:
 
 
 @app.get("/healthz", response_model=HealthResponse, tags=["health"])
-async def healthz(settings: Settings = Depends(get_settings)) -> HealthResponse | JSONResponse:
+async def healthz(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> HealthResponse | JSONResponse:
     """Platform health check alias returning database and storage readiness."""
-    return await health_check(settings=settings)
+    return await health_check(request=request, settings=settings)
 
 
 @app.get("/api/monitor/health", tags=["change-monitor"])
@@ -349,7 +352,10 @@ def _collect_execution_screenshots(
 
 
 @app.get("/api/health", response_model=HealthResponse)
-async def health_check(settings: Settings = Depends(get_settings)) -> HealthResponse | JSONResponse:
+async def health_check(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> HealthResponse | JSONResponse:
     """Return service health and verify live Neon PostgreSQL connectivity."""
     def _check_sync() -> bool:
         init_db(settings.database_url)
@@ -361,11 +367,16 @@ async def health_check(settings: Settings = Depends(get_settings)) -> HealthResp
     except Exception:
         logger.exception("Health check failed while verifying Neon PostgreSQL database.")
 
+    pw_status = getattr(request.app.state, "playwright_runtime", None) or get_playwright_runtime_status()
+    browser_available = bool(pw_status.get("available")) if isinstance(pw_status, dict) else False
+
     payload = HealthResponse(
         status="ok" if db_ok else "degraded",
         database_connected=db_ok,
         database_path=describe_database_target(settings.database_url),
         storage_dir="neon-object-storage",
+        browser_available=browser_available,
+        playwright=pw_status if isinstance(pw_status, dict) else None,
     )
     if not db_ok:
         return JSONResponse(status_code=503, content=payload.model_dump())

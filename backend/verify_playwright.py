@@ -21,36 +21,48 @@ from urllib.parse import quote
 
 from playwright.sync_api import sync_playwright
 
-from app.browser import _configure_playwright_browsers_path, resolve_playwright_cache_dir
+from app.browser import (
+    _configure_playwright_browsers_path,
+    get_chromium_launch_args,
+    resolve_playwright_cache_dir,
+)
 
 
-def verify_playwright_deployment() -> dict[str, str | int | bool]:
+def verify_playwright_deployment() -> dict[str, str | int | bool | list[str]]:
     """Run an end-to-end headless Chromium launch, page render, screenshot, and clean close check."""
     configured_path = _configure_playwright_browsers_path()
     playwright_version = importlib.metadata.version("playwright")
-
-    launch_args = [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-    ]
-    if sys.platform.startswith("win"):
-        launch_args = ["--disable-gpu"]
+    cwd = os.getcwd()
+    launch_args = get_chromium_launch_args()
 
     with sync_playwright() as playwright:
         executable_path = playwright.chromium.executable_path
         cache_dir = resolve_playwright_cache_dir(executable_path)
+        cache_path = Path(cache_dir)
+        chromium_dirs = (
+            [p.name for p in sorted(cache_path.glob("chromium-*")) if p.is_dir()]
+            if cache_path.is_dir()
+            else []
+        )
+        headless_shell_dirs = (
+            [p.name for p in sorted(cache_path.glob("chromium_headless_shell-*")) if p.is_dir()]
+            if cache_path.is_dir()
+            else []
+        )
+        headless_shell_exists = bool(headless_shell_dirs)
         executable_exists = bool(executable_path and os.path.isfile(executable_path))
         executable_accessible = bool(
             executable_exists and os.access(executable_path, os.R_OK | os.X_OK)
         )
 
+        print(f"Working directory: {cwd}")
         print(f"Playwright version: {playwright_version}")
         print(f"PLAYWRIGHT_BROWSERS_PATH: {configured_path or '(default)'}")
         print(f"Browser cache directory: {cache_dir}")
         print(f"Expected Chromium executable path: {executable_path}")
         print(f"Executable exists: {executable_exists} (accessible={executable_accessible})")
+        print(f"Chromium directories: {chromium_dirs}")
+        print(f"Headless-shell exists: {headless_shell_exists} (dirs={headless_shell_dirs})")
 
         if not executable_exists:
             print("Headless launch result: FAILED (executable missing)")
@@ -110,6 +122,7 @@ def verify_playwright_deployment() -> dict[str, str | int | bool]:
         print("Browser close result: CLEAN")
 
     return {
+        "cwd": cwd,
         "playwright_version": playwright_version,
         "chromium_version": chromium_version,
         "browsers_path": configured_path or "(default)",
@@ -117,6 +130,9 @@ def verify_playwright_deployment() -> dict[str, str | int | bool]:
         "executable_path": executable_path,
         "executable_exists": executable_exists,
         "executable_accessible": executable_accessible,
+        "chromium_dirs": chromium_dirs,
+        "headless_shell_dirs": headless_shell_dirs,
+        "headless_shell_exists": headless_shell_exists,
         "headless_launch_result": "SUCCESS",
         "test_url_opened": True,
         "browser_closed_cleanly": True,

@@ -678,6 +678,8 @@ class HealthResponse(BaseModel):
     database_connected: bool
     database_path: str
     storage_dir: str
+    browser_available: bool = False
+    playwright: dict[str, object] | None = None
 
 
 def get_settings() -> Settings:

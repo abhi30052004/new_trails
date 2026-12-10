@@ -180,7 +180,7 @@ The system follows this processing sequence:
 
 ### Render Deployment
 
-The Render service is defined in `render.yaml` and uses the `backend` directory as its root. `PLAYWRIGHT_BROWSERS_PATH=0` is configured for both build and runtime so Playwright installs and loads Chromium and its headless shell from the virtualenv's package-local browser directory instead of `/opt/render/.cache/ms-playwright`. The build command installs pinned Python dependencies from `requirements.txt`, installs Chromium with `--with-deps`, lists installed browsers, and runs `verify_playwright.py` to fail fast if headless Chromium cannot launch, render a test page, and close cleanly. The start command runs Uvicorn serving `app.main:app` on `$PORT`.
+The Render service is defined in `render.yaml` and uses the `backend` directory as its root. `PLAYWRIGHT_BROWSERS_PATH=/opt/render/project/src/.playwright-browsers` is configured for both build and runtime so Playwright installs and loads Chromium and Chrome Headless Shell inside the deployed application artifact instead of `/opt/render/.cache/ms-playwright`. The build command installs pinned Python dependencies from `requirements.txt` (`playwright==1.65.3`), installs Chromium with `python -m playwright install chromium` (without `--with-deps`), lists installed browsers, and runs `verify_playwright.py` to fail fast if headless Chromium cannot launch, render a test page, and close cleanly. At FastAPI startup, the backend verifies Playwright/Chromium paths and performs an actual headless launch against `https://example.com`. The start command runs one Uvicorn worker serving `app.main:app` on `$PORT`.
 
 ---
 
