@@ -117,6 +117,17 @@ def _configure_playwright_browsers_path() -> str | None:
     """
     configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if configured:
+        if (
+            configured.startswith("/opt/render/")
+            and not Path(configured).is_dir()
+            and Path("/ms-playwright").is_dir()
+        ):
+            logger.warning(
+                "PLAYWRIGHT_BROWSERS_PATH=%r does not exist in container; falling back to /ms-playwright",
+                configured,
+            )
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/ms-playwright"
+            return "/ms-playwright"
         return configured
 
     for candidate in (
