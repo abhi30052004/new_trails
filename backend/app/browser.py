@@ -124,6 +124,7 @@ def _configure_playwright_browsers_path() -> str | None:
         BACKEND_DIR.parent / ".playwright-browsers",
         BACKEND_DIR / ".playwright",
         BACKEND_DIR.parent / ".playwright",
+        Path("/ms-playwright"),
     ):
         if candidate.is_dir():
             resolved = str(candidate)
@@ -175,6 +176,7 @@ async def verify_playwright_runtime() -> dict[str, object]:
 
     browsers_path = _configure_playwright_browsers_path()
     configured_env = browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)"
+    python_executable = sys.executable
     cwd = os.getcwd()
     try:
         pw_version = importlib.metadata.version("playwright")
@@ -265,6 +267,7 @@ async def verify_playwright_runtime() -> dict[str, object]:
         info: dict[str, object] = {
             "checked": True,
             "available": available,
+            "python_executable": python_executable,
             "cwd": cwd,
             "playwright_version": pw_version,
             "browsers_path": configured_env,
@@ -288,12 +291,13 @@ async def verify_playwright_runtime() -> dict[str, object]:
         if not available:
             logger.error(
                 "Playwright startup verification FAILED (browser_available=False): "
-                "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s cache_dir=%s "
-                "executable_path=%s executable_exists=%s executable_accessible=%s "
+                "playwright_version=%s python_executable=%s cwd=%s PLAYWRIGHT_BROWSERS_PATH=%s "
+                "cache_dir=%s executable_path=%s executable_exists=%s executable_accessible=%s "
                 "headless_shell_exists=%s headless_shell_dirs=%s launch_result=%s",
                 pw_version,
-                configured_env,
+                python_executable,
                 cwd,
+                configured_env,
                 cache_dir,
                 exe_path,
                 exe_exists,
@@ -305,15 +309,17 @@ async def verify_playwright_runtime() -> dict[str, object]:
         else:
             logger.info(
                 "Playwright startup verification PASSED (browser_available=True): "
-                "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s cache_dir=%s "
-                "executable_path=%s executable_exists=%s headless_shell_exists=%s "
-                "headless_shell_dirs=%s launch_result=%s test_page_title=%r",
+                "playwright_version=%s python_executable=%s cwd=%s PLAYWRIGHT_BROWSERS_PATH=%s "
+                "cache_dir=%s executable_path=%s executable_exists=%s executable_accessible=%s "
+                "headless_shell_exists=%s headless_shell_dirs=%s launch_result=%s test_page_title=%r",
                 pw_version,
-                configured_env,
+                python_executable,
                 cwd,
+                configured_env,
                 cache_dir,
                 exe_path,
                 exe_exists,
+                exe_accessible,
                 headless_shell_exists,
                 headless_shell_dirs,
                 launch_result,
@@ -325,15 +331,17 @@ async def verify_playwright_runtime() -> dict[str, object]:
         launch_result = f"FAILED ({type(exc).__name__}: {exc})"
         logger.exception(
             "Playwright startup verification FAILED (browser_available=False): "
-            "playwright_version=%s PLAYWRIGHT_BROWSERS_PATH=%s cwd=%s error=%s",
+            "playwright_version=%s python_executable=%s cwd=%s PLAYWRIGHT_BROWSERS_PATH=%s error=%s",
             pw_version,
-            configured_env,
+            python_executable,
             cwd,
+            configured_env,
             exc,
         )
         info = {
             "checked": True,
             "available": False,
+            "python_executable": python_executable,
             "cwd": cwd,
             "playwright_version": pw_version,
             "browsers_path": configured_env,

@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,22 +6,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Base libraries needed by OpenCV / RapidOCR / Playwright runtime
+# OpenMP runtime needed by rapidocr-onnxruntime on Ubuntu Noble
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libglib2.0-0 \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --upgrade pip \
-    && python -m pip install --no-cache-dir -r requirements.txt \
-    && python -m playwright install --with-deps chromium \
-    && chmod -R a+rX /ms-playwright \
-    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt ./requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY verify_playwright.py .
-RUN python verify_playwright.py
+COPY . .
+
+# Verify pre-installed Chromium and Chrome Headless Shell in /ms-playwright without re-downloading
+RUN python -m playwright install --list && python verify_playwright.py
 
 EXPOSE 10000
 

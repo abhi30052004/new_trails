@@ -55,6 +55,7 @@ def verify_playwright_deployment() -> dict[str, str | int | bool | list[str]]:
             executable_exists and os.access(executable_path, os.R_OK | os.X_OK)
         )
 
+        print(f"Python executable: {sys.executable}")
         print(f"Working directory: {cwd}")
         print(f"Playwright version: {playwright_version}")
         print(f"PLAYWRIGHT_BROWSERS_PATH: {configured_path or '(default)'}")
@@ -122,6 +123,7 @@ def verify_playwright_deployment() -> dict[str, str | int | bool | list[str]]:
         print("Browser close result: CLEAN")
 
     return {
+        "python_executable": sys.executable,
         "cwd": cwd,
         "playwright_version": playwright_version,
         "chromium_version": chromium_version,

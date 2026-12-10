@@ -1,17 +1,17 @@
 services:
   - type: web
     name: website-change-monitor-api
-    runtime: python
+    runtime: docker
     rootDir: backend
-    buildCommand: pip install -r requirements.txt && python -m playwright install chromium && python -m playwright install --list && python verify_playwright.py
-    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: "10000"
-      # Persist Chromium & headless-shell binaries inside the deployed Render application artifact
+      # Official Playwright Docker image pre-installs Chromium & headless-shell here
       - key: PLAYWRIGHT_BROWSERS_PATH
-        value: /opt/render/project/src/.playwright-browsers
+        value: /ms-playwright
       # Paste your Neon PostgreSQL connection string in the Render dashboard
       - key: DATABASE_URL
         sync: false
