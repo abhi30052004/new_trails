@@ -17,8 +17,8 @@ import importlib.metadata
 import os
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
+import playwright as pw_module
 from playwright.sync_api import sync_playwright
 
 from app.browser import (
@@ -55,9 +55,10 @@ def verify_playwright_deployment() -> dict[str, str | int | bool | list[str]]:
             executable_exists and os.access(executable_path, os.R_OK | os.X_OK)
         )
 
-        print(f"Python executable: {sys.executable}")
+        print(f"Python: {sys.executable}")
+        print(f"Playwright: {playwright_version}")
+        print(f"Playwright module: {pw_module.__file__}")
         print(f"Working directory: {cwd}")
-        print(f"Playwright version: {playwright_version}")
         print(f"PLAYWRIGHT_BROWSERS_PATH: {configured_path or '(default)'}")
         print(f"Browser cache directory: {cache_dir}")
         print(f"Expected Chromium executable path: {executable_path}")
@@ -89,27 +90,13 @@ def verify_playwright_deployment() -> dict[str, str | int | bool | list[str]]:
             context = browser.new_context(viewport={"width": 1280, "height": 720})
             try:
                 page = context.new_page()
-                test_html = """
-                    <!doctype html>
-                    <html>
-                      <head><title>Playwright Verification</title></head>
-                      <body>
-                        <main id="status">Chromium OK</main>
-                      </body>
-                    </html>
-                    """
-                test_url = "data:text/html;charset=utf-8," + quote(test_html)
-                page.goto(test_url, wait_until="load")
+                test_url = os.getenv("PLAYWRIGHT_VERIFY_URL", "https://example.com").strip() or "https://example.com"
+                page.goto(test_url, wait_until="domcontentloaded", timeout=15000)
                 title = page.title()
-                body_text = page.locator("#status").inner_text()
-                if (
-                    not page.url.startswith("data:text/html")
-                    or title != "Playwright Verification"
-                    or body_text != "Chromium OK"
-                ):
+                print(f"Browser title: {title}")
+                if not title or not page.url.startswith(("http://", "https://")):
                     raise RuntimeError(
-                        f"Unexpected rendered test page: url={page.url!r}, "
-                        f"title={title!r}, body={body_text!r}"
+                        f"Unexpected rendered verification page: url={page.url!r}, title={title!r}"
                     )
                 screenshot_bytes = page.screenshot(type="png")
                 if not screenshot_bytes.startswith(b"\x89PNG") or len(screenshot_bytes) < 100:

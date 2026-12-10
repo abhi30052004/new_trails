@@ -9,9 +9,6 @@ services:
     envVars:
       - key: PORT
         value: "10000"
-      # Official Playwright Docker image pre-installs Chromium & headless-shell here
-      - key: PLAYWRIGHT_BROWSERS_PATH
-        value: /ms-playwright
       # Paste your Neon PostgreSQL connection string in the Render dashboard
       - key: DATABASE_URL
         sync: false
