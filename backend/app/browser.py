@@ -77,8 +77,8 @@ HOST_VALIDATION_CACHE_MAX_ENTRIES = 512
 def _configure_playwright_browsers_path() -> str | None:
     """Resolve PLAYWRIGHT_BROWSERS_PATH dynamically without hardcoding browser revisions.
 
-    Respects an already configured PLAYWRIGHT_BROWSERS_PATH (e.g. /ms-playwright in Docker).
-    Falls back to a project-local .playwright directory when present (e.g. Native Python builds).
+    Respects an already configured PLAYWRIGHT_BROWSERS_PATH (e.g. /ms-playwright in Docker or 0).
+    Falls back to a project-local .playwright directory or package-local .local-browsers when present.
     """
     configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if configured:
@@ -89,11 +89,47 @@ def _configure_playwright_browsers_path() -> str | None:
             resolved = str(candidate)
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = resolved
             return resolved
+
+    with suppress(Exception):
+        import playwright as _pw_pkg
+
+        local_browsers = (
+            Path(_pw_pkg.__file__).resolve().parent / "driver" / "package" / ".local-browsers"
+        )
+        if local_browsers.is_dir():
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
+            return "0"
     return None
 
 
+def resolve_playwright_cache_dir(executable_path: str | None = None) -> str:
+    """Return the resolved Playwright browser cache directory for diagnostics."""
+    configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if configured == "0":
+        with suppress(Exception):
+            import playwright as _pw_pkg
+
+            return str(
+                Path(_pw_pkg.__file__).resolve().parent / "driver" / "package" / ".local-browsers"
+            )
+        return "0"
+    if configured:
+        return os.path.abspath(configured)
+    if executable_path:
+        for parent in Path(executable_path).resolve().parents:
+            if parent.name.startswith(("chromium-", "chromium_headless_shell-")):
+                return str(parent.parent)
+    if sys.platform.startswith("win"):
+        base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return str(Path(base) / "ms-playwright")
+    if sys.platform == "darwin":
+        return str(Path.home() / "Library" / "Caches" / "ms-playwright")
+    xdg_cache = os.getenv("XDG_CACHE_HOME", "").strip() or str(Path.home() / ".cache")
+    return str(Path(xdg_cache) / "ms-playwright")
+
+
 async def verify_playwright_runtime() -> dict[str, object]:
-    """Check Playwright installation and headless Chromium executable accessibility at startup."""
+    """Check Playwright installation and Chromium executable accessibility at startup."""
     import importlib.metadata
 
     browsers_path = _configure_playwright_browsers_path()
@@ -103,30 +139,43 @@ async def verify_playwright_runtime() -> dict[str, object]:
     try:
         pw = await async_playwright().start()
         exe_path = exe_override or pw.chromium.executable_path
+        cache_dir = resolve_playwright_cache_dir(exe_path)
         exists = bool(exe_path and os.path.isfile(exe_path))
         executable = bool(exe_path and os.access(exe_path, os.X_OK))
+        headless_shell_dirs = (
+            [p.name for p in sorted(Path(cache_dir).glob("chromium_headless_shell-*"))]
+            if Path(cache_dir).is_dir()
+            else []
+        )
         info: dict[str, object] = {
             "playwright_version": pw_version,
             "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "cache_dir": cache_dir,
             "executable_path": exe_path,
             "exists": exists,
             "executable": executable,
+            "headless_shell_dirs": headless_shell_dirs,
         }
         if not exists or not executable:
             logger.error(
-                "Playwright Chromium unavailable at startup: version=%s browsers_path=%s executable_path=%s exists=%s executable=%s",
+                "Playwright Chromium unavailable at startup: version=%s browsers_path=%s cache_dir=%s executable_path=%s exists=%s executable=%s headless_shell_dirs=%s",
                 pw_version,
                 info["browsers_path"],
+                cache_dir,
                 exe_path,
                 exists,
                 executable,
+                headless_shell_dirs,
             )
         else:
             logger.info(
-                "Playwright Chromium ready: version=%s browsers_path=%s executable_path=%s",
+                "Playwright Chromium ready: version=%s browsers_path=%s cache_dir=%s executable_path=%s exists=%s headless_shell_dirs=%s",
                 pw_version,
                 info["browsers_path"],
+                cache_dir,
                 exe_path,
+                exists,
+                headless_shell_dirs,
             )
         return info
     except Exception as exc:
@@ -134,6 +183,7 @@ async def verify_playwright_runtime() -> dict[str, object]:
         return {
             "playwright_version": pw_version,
             "browsers_path": browsers_path or os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)",
+            "cache_dir": resolve_playwright_cache_dir(),
             "error": str(exc),
         }
     finally:
@@ -187,7 +237,7 @@ class BrowserSession:
         self.crash_reason: str | None = None
 
     async def _launch_browser(self) -> Browser:
-        """Launch Playwright Chromium with container-safe flags and local Chrome/Edge fallback."""
+        """Launch Playwright Chromium with container-safe flags and explicit failure diagnostics."""
         assert self._playwright is not None
         raw_args = os.getenv("SCRAPER_CHROMIUM_ARGS", "").strip()
         if raw_args:
@@ -226,21 +276,13 @@ class BrowserSession:
         try:
             return await self._playwright.chromium.launch(**launch_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
-            if "Executable doesn't exist" in str(exc) and not executable_path:
-                for channel in ("chrome", "msedge"):
-                    with suppress(Exception):
-                        return await self._playwright.chromium.launch(
-                            headless=self.headless,
-                            channel=channel,
-                            args=launch_args or None,
-                            handle_sigint=self.handle_signals,
-                            handle_sigterm=self.handle_signals,
-                            handle_sighup=self.handle_signals,
-                        )
+            expected_exe = executable_path or self._playwright.chromium.executable_path
             logger.exception(
-                "Playwright Chromium launch failed (PLAYWRIGHT_BROWSERS_PATH=%r, executable_path=%r, headless=%s): %s",
+                "Playwright Chromium launch failed (PLAYWRIGHT_BROWSERS_PATH=%r, cache_dir=%r, expected_executable=%r, executable_exists=%s, headless=%s): %s",
                 os.getenv("PLAYWRIGHT_BROWSERS_PATH"),
-                executable_path,
+                resolve_playwright_cache_dir(expected_exe),
+                expected_exe,
+                bool(expected_exe and os.path.isfile(expected_exe)),
                 self.headless,
                 exc,
             )

@@ -180,7 +180,7 @@ The system follows this processing sequence:
 
 ### Render Deployment
 
-The Render service is defined in `render.yaml` and uses the `backend` directory as its root. Its Python build command installs the requirements and Chromium, then runs `verify_playwright.py`; deployment fails if Chromium cannot be accessed, launched headlessly, or used to capture a PNG screenshot. The build and running service use Playwright's default browser cache for the same service user. The start command runs one Uvicorn worker so the in-process monitor scheduler remains active.
+The Render service is defined in `render.yaml` and uses the `backend` directory as its root. `PLAYWRIGHT_BROWSERS_PATH=0` is configured for both build and runtime so Playwright installs and loads Chromium and its headless shell from the virtualenv's package-local browser directory instead of `/opt/render/.cache/ms-playwright`. The build command installs pinned Python dependencies from `requirements.txt`, installs Chromium with `--with-deps`, lists installed browsers, and runs `verify_playwright.py` to fail fast if headless Chromium cannot launch, render a test page, and close cleanly. The start command runs Uvicorn serving `app.main:app` on `$PORT`.
 
 ---
 
