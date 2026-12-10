@@ -21,7 +21,12 @@ import psycopg
 from psycopg_pool import PoolTimeout
 from starlette.types import ASGIApp
 
-from .browser import get_playwright_runtime_status, verify_playwright_runtime
+from .browser import (
+    get_active_browser_sessions,
+    get_playwright_runtime_status,
+    get_process_memory_mb,
+    verify_playwright_runtime,
+)
 from .capture import capture_websites
 from .config import (
     CaptureRequest,
@@ -121,15 +126,33 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.capture_semaphore = asyncio.Semaphore(settings.max_concurrent_captures)
     application.state.capture_semaphore_loop = asyncio.get_running_loop()
     monitor_scheduler.start()
+    logger.info(
+        "FastAPI application startup complete (max_concurrent_captures=%d, max_concurrent_checks=%d, active_browsers=%d, rss_mb=%s)",
+        settings.max_concurrent_captures,
+        monitor_settings.max_concurrent_checks,
+        get_active_browser_sessions(),
+        get_process_memory_mb(),
+    )
     try:
         yield
     finally:
+        logger.info(
+            "FastAPI shutdown initiated (active_tasks=%d, active_browsers=%d, rss_mb=%s)",
+            len(monitor_service._active_tasks),
+            get_active_browser_sessions(),
+            get_process_memory_mb(),
+        )
         monitor_service.begin_shutdown()
         await monitor_scheduler.stop()
         await monitor_service.shutdown()
         application.state.capture_semaphore = None
         application.state.capture_semaphore_loop = None
         close_all_pools()
+        logger.info(
+            "FastAPI shutdown complete (active_browsers=%d, rss_mb=%s)",
+            get_active_browser_sessions(),
+            get_process_memory_mb(),
+        )
 
 
 cors_origins, cors_origin_regex = get_cors_settings()

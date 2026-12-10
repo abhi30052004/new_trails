@@ -389,6 +389,14 @@ def get_monitor_scheduler_status(
     }
 
 
+def _log_background_task_done(task: asyncio.Task[Any], *, label: str) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Unhandled background %s exception: %s", label, exc, exc_info=exc)
+
+
 def _validate_safe_id(value: str, label: str) -> str:
     if not _SAFE_ID_RE.match(value):
         raise HTTPException(
@@ -732,6 +740,11 @@ def create_site_router(
             runtime._discovery_tasks_by_site[site_id] = task
             task.add_done_callback(runtime._discovery_tasks.discard)
             task.add_done_callback(
+                lambda done_task, sid=site_id: _log_background_task_done(
+                    done_task, label=f"discovery({sid})"
+                )
+            )
+            task.add_done_callback(
                 lambda done_task, sid=site_id: (
                     runtime._discovery_tasks_by_site.pop(sid, None)
                     if runtime._discovery_tasks_by_site.get(sid) is done_task
@@ -742,17 +755,16 @@ def create_site_router(
             assert status_obj is not None
             return status_obj
 
-        async with runtime.service.get_discovery_semaphore():
-            return await runtime.service.discover_site(
-                site_id,
-                sitemap_url=req.sitemap_url,
-                crawl_depth=req.crawl_depth,
-                max_pages=req.max_pages,
-                monitor_interval_seconds=req.monitor_interval_seconds,
-                monitoring_scope=req.monitoring_scope,
-                discover_api_endpoints=req.discover_api_endpoints,
-                register_for_monitoring=req.register_for_monitoring,
-            )
+        return await runtime.service.discover_site(
+            site_id,
+            sitemap_url=req.sitemap_url,
+            crawl_depth=req.crawl_depth,
+            max_pages=req.max_pages,
+            monitor_interval_seconds=req.monitor_interval_seconds,
+            monitoring_scope=req.monitoring_scope,
+            discover_api_endpoints=req.discover_api_endpoints,
+            register_for_monitoring=req.register_for_monitoring,
+        )
 
     @site_router.get(
         "/api/sites/{site_id}/pages",
@@ -1691,6 +1703,11 @@ def create_site_router(
         task = asyncio.create_task(runtime.service.run_site_scan(scan.scan_id))
         runtime._discovery_tasks.add(task)
         task.add_done_callback(runtime._discovery_tasks.discard)
+        task.add_done_callback(
+            lambda done_task, sid=scan.scan_id: _log_background_task_done(
+                done_task, label=f"site_scan({sid})"
+            )
+        )
         return scan
 
     @site_router.get(

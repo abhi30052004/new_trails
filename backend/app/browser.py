@@ -77,6 +77,31 @@ _LAST_PLAYWRIGHT_RUNTIME_STATUS: dict[str, object] = {
     "checked": False,
     "available": False,
 }
+_ACTIVE_BROWSER_SESSIONS = 0
+
+
+def get_active_browser_sessions() -> int:
+    """Return the count of currently open Playwright BrowserSession instances."""
+    return _ACTIVE_BROWSER_SESSIONS
+
+
+def get_process_memory_mb() -> float | None:
+    """Return current process RSS memory in MiB when available on the host OS."""
+    proc_status = Path("/proc/self/status")
+    if proc_status.is_file():
+        with suppress(Exception):
+            for line in proc_status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 1)
+    with suppress(Exception):
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+        return round(usage / divisor, 1)
+    return None
 
 
 def get_playwright_runtime_status() -> dict[str, object]:
@@ -594,11 +619,14 @@ class BrowserSession:
         return self.page
 
     async def __aenter__(self) -> BrowserSession:
+        global _ACTIVE_BROWSER_SESSIONS
         self._closing = False
         self.browser_disconnected = False
         self.page_crashed = False
         self.crash_reason = None
         _configure_playwright_browsers_path()
+        _ACTIVE_BROWSER_SESSIONS += 1
+        self._counted_active = True
         try:
             self._playwright = await async_playwright().start()
             self._browser = await self._launch_browser()
@@ -646,6 +674,7 @@ class BrowserSession:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        global _ACTIVE_BROWSER_SESSIONS
         self._closing = True
         inflight_tasks = list(self._inflight_host_checks.values())
         self._inflight_host_checks.clear()
@@ -664,21 +693,32 @@ class BrowserSession:
         self._browser = None
         self._playwright = None
 
-        if page is not None:
-            with suppress(BaseException):
-                await asyncio.wait_for(page.unroute_all(behavior="ignoreErrors"), timeout=2.0)
-            with suppress(BaseException):
-                if not page.is_closed():
-                    await asyncio.wait_for(page.close(), timeout=3.0)
-        if context is not None:
-            with suppress(BaseException):
-                await asyncio.wait_for(context.close(), timeout=4.0)
-        if browser is not None:
-            with suppress(BaseException):
-                await asyncio.wait_for(browser.close(), timeout=5.0)
-        if playwright is not None:
-            with suppress(BaseException):
-                await asyncio.wait_for(playwright.stop(), timeout=5.0)
+        try:
+            if page is not None:
+                with suppress(BaseException):
+                    await asyncio.wait_for(page.unroute_all(behavior="ignoreErrors"), timeout=2.0)
+                with suppress(BaseException):
+                    if not page.is_closed():
+                        await asyncio.wait_for(page.close(), timeout=3.0)
+            if context is not None:
+                try:
+                    await asyncio.wait_for(context.close(), timeout=4.0)
+                except BaseException as exc:
+                    logger.warning("Playwright context close did not finish cleanly: %s", exc)
+            if browser is not None:
+                try:
+                    await asyncio.wait_for(browser.close(), timeout=5.0)
+                except BaseException as exc:
+                    logger.warning("Playwright browser close did not finish cleanly: %s", exc)
+            if playwright is not None:
+                try:
+                    await asyncio.wait_for(playwright.stop(), timeout=5.0)
+                except BaseException as exc:
+                    logger.warning("Playwright driver stop did not finish cleanly: %s", exc)
+        finally:
+            if getattr(self, "_counted_active", False):
+                self._counted_active = False
+                _ACTIVE_BROWSER_SESSIONS = max(0, _ACTIVE_BROWSER_SESSIONS - 1)
 
 
 async def navigate_to_url(

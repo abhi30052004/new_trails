@@ -4609,6 +4609,9 @@ class MonitorStorage:
                 if scan_id is not None:
                     clauses.append("scan_id = %s")
                     params.append(scan_id)
+                else:
+                    # Scheduled polling must not steal active scan-orchestration jobs.
+                    clauses.append("job_type <> 'scan'")
                 rows = conn.execute(
                     f"""
                     SELECT job_id FROM scan_queue
@@ -4741,7 +4744,7 @@ class MonitorStorage:
             with self._connect() as conn:
                 stale_jobs = conn.execute(
                     """
-                    SELECT job_id, attempt_count, max_retries
+                    SELECT job_id, job_type, attempt_count, max_retries
                     FROM scan_queue
                     WHERE status = 'running'
                     FOR UPDATE SKIP LOCKED
@@ -4750,7 +4753,20 @@ class MonitorStorage:
                 for j in stale_jobs:
                     attempts = int(j["attempt_count"] or 0)
                     max_retries = int(j["max_retries"] or 0)
-                    if attempts <= max_retries:
+                    if j["job_type"] == "scan":
+                        conn.execute(
+                            """
+                            UPDATE scan_queue
+                            SET status = 'failed',
+                                completed_at = %s,
+                                error_details = 'Scan interrupted by application restart.',
+                                updated_at = %s
+                            WHERE job_id = %s
+                            """,
+                            (now, now, j["job_id"]),
+                        )
+                        failed += 1
+                    elif attempts <= max_retries:
                         conn.execute(
                             """
                             UPDATE scan_queue

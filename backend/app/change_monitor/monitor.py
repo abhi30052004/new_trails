@@ -34,6 +34,8 @@ from app.browser import (
     BrowserSession,
     click_load_more_buttons,
     dismiss_popups,
+    get_active_browser_sessions,
+    get_process_memory_mb,
     navigate_to_url,
 )
 from app.capture import SKIPPED_LINK_EXTENSIONS, scroll_and_wait
@@ -4177,14 +4179,22 @@ class MonitorScheduler:
 
             if stop_event.is_set() or self.service.is_shutting_down:
                 return []
+            claim_limit = max(1, self.service.settings.max_concurrent_checks)
             return self.service.storage.claim_next_due_queue_jobs(
-                limit=max(self.service.settings.max_concurrent_checks * 2, 4),
+                limit=claim_limit,
                 now_iso=now_iso,
             )
 
         jobs = await asyncio.to_thread(_poll_and_claim)
         if not jobs:
             return []
+        logger.info(
+            "MonitorScheduler claimed %d queue job(s) (active_tasks=%d, active_browsers=%d, rss_mb=%s)",
+            len(jobs),
+            len(self.service._active_tasks),
+            get_active_browser_sessions(),
+            get_process_memory_mb(),
+        )
         if stop_event.is_set() or self.service.is_shutting_down:
             for job in jobs:
                 with suppress(Exception):
@@ -4286,9 +4296,21 @@ class MonitorScheduler:
         self.service.reset_shutdown()
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop())
+        logger.info(
+            "MonitorScheduler started (poll_interval=%.1fs, max_concurrent_checks=%d, rss_mb=%s)",
+            self.poll_interval_seconds,
+            self.service.settings.max_concurrent_checks,
+            get_process_memory_mb(),
+        )
 
     async def stop(self, *, timeout_seconds: float | None = None) -> None:
         """Stop scheduling new jobs and wait up to grace period before cancelling active scheduler work."""
+        logger.info(
+            "MonitorScheduler stopping (active_tasks=%d, active_browsers=%d, rss_mb=%s)",
+            len(self.service._active_tasks),
+            get_active_browser_sessions(),
+            get_process_memory_mb(),
+        )
         self._stop_event.set()
         task = self._task
         self._task = None
