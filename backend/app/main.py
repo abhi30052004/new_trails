@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image
 import psycopg
 from psycopg_pool import PoolTimeout
+from starlette.types import ASGIApp
 
 from .browser import get_playwright_runtime_status, verify_playwright_runtime
 from .capture import capture_websites
@@ -131,13 +132,28 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         close_all_pools()
 
 
-app = FastAPI(
+cors_origins, cors_origin_regex = get_cors_settings()
+
+
+class _CORSWrappedFastAPI(FastAPI):
+    """Wrap the entire ASGI stack (including ServerErrorMiddleware) in a single CORSMiddleware."""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return CORSMiddleware(
+            super().build_middleware_stack(),
+            allow_origins=cors_origins,
+            allow_origin_regex=cors_origin_regex,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+        )
+
+
+app = _CORSWrappedFastAPI(
     title="Universal Website Screenshot Capture",
     version="0.3.0",
     lifespan=lifespan,
 )
-
-cors_origins, cors_origin_regex = get_cors_settings()
 
 
 def _cors_headers(request: Request) -> dict[str, str]:
@@ -228,15 +244,6 @@ app.include_router(
         scheduler=monitor_scheduler,
         settings=monitor_settings,
     )
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_origin_regex=cors_origin_regex,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
 )
 
 
