@@ -99,7 +99,7 @@ monitor_storage = MonitorStorage(monitor_settings)
 monitor_service = ChangeMonitorService(storage=monitor_storage, settings=monitor_settings)
 monitor_scheduler = MonitorScheduler(
     monitor_service,
-    poll_interval_seconds=max(1.0, float(os.getenv("MONITOR_POLL_INTERVAL_SECONDS", "3.0"))),
+    poll_interval_seconds=max(1.0, float(os.getenv("MONITOR_POLL_INTERVAL_SECONDS", "10.0"))),
 )
 
 

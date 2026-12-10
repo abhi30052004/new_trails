@@ -4596,10 +4596,12 @@ class MonitorStorage:
         limit: int = 2,
         now_iso: str | None = None,
         scan_id: str | None = None,
+        excluded_site_ids: set[str] | list[str] | None = None,
     ) -> list[ScanQueueJobRecord]:
         """Atomically claim up to `limit` pending due queue jobs ordered by priority and age."""
         self.init_db()
         cutoff = now_iso or utc_now_iso()
+        excluded_list = [sid for sid in (excluded_site_ids or []) if sid]
 
         def _claim() -> list[ScanQueueJobRecord]:
             claimed: list[ScanQueueJobRecord] = []
@@ -4612,6 +4614,9 @@ class MonitorStorage:
                 else:
                     # Scheduled polling must not steal active scan-orchestration jobs.
                     clauses.append("job_type <> 'scan'")
+                if excluded_list:
+                    clauses.append("(site_id IS NULL OR NOT (site_id = ANY(%s)))")
+                    params.append(excluded_list)
                 rows = conn.execute(
                     f"""
                     SELECT job_id FROM scan_queue
@@ -4680,6 +4685,7 @@ class MonitorStorage:
         *,
         retryable: bool = True,
         retry_delay_seconds: float = 2.0,
+        consume_retry: bool = True,
     ) -> ScanQueueJobRecord | None:
         """Schedule a retry if attempts remain and error is transient, otherwise mark job failed."""
         self.init_db()
@@ -4695,7 +4701,23 @@ class MonitorStorage:
                 return None
             attempts = int(row["attempt_count"] or 0)
             max_retries = int(row["max_retries"] or 0)
-            if retryable and attempts <= max_retries:
+            if retryable and not consume_retry:
+                next_retry = (
+                    now_dt + timedelta(seconds=max(0.05, retry_delay_seconds))
+                ).isoformat()
+                conn.execute(
+                    """
+                    UPDATE scan_queue
+                    SET status = 'pending',
+                        attempt_count = GREATEST(0, attempt_count - 1),
+                        next_retry_at = %s,
+                        error_details = %s,
+                        updated_at = %s
+                    WHERE job_id = %s
+                    """,
+                    (next_retry, error_details, now, job_id),
+                )
+            elif retryable and attempts <= max_retries:
                 next_retry = (
                     now_dt + timedelta(seconds=max(0.05, retry_delay_seconds))
                 ).isoformat()

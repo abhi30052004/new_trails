@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import heapq
 import json
 import logging
@@ -800,7 +801,7 @@ async def _capture_and_evaluate_with_playwright(
                     )
                     if resources_changed:
                         tier1 = "visual_only"
-                    elif force_visual_check and baseline_png is not None:
+                    elif force_visual_check and target.confirm_noise and baseline_png is not None:
                         ssim_chk, ratio_chk, regions_chk, _ = await asyncio.to_thread(
                             analyze_visual_diff,
                             baseline_png,
@@ -1694,6 +1695,8 @@ class ChangeMonitorService:
         self._global_invalidated_before_epoch: int = 0
         self._target_invalidated_before_epoch: dict[str, int] = {}
         self._discovery_cancel_events: dict[str, threading.Event] = {}
+        self._active_site_work: dict[str, int] = {}
+        self._site_work_lock = threading.Lock()
         self._shutting_down: bool = False
         self._shutdown_event: threading.Event = threading.Event()
         self._active_tasks: set[asyncio.Task[Any]] = set()
@@ -1723,6 +1726,31 @@ class ChangeMonitorService:
     def _unregister_active_task(self, task: asyncio.Task[Any] | None) -> None:
         if task is not None:
             self._active_tasks.discard(task)
+
+    def _begin_site_work(self, site_id: str | None) -> None:
+        if site_id:
+            with self._site_work_lock:
+                self._active_site_work[site_id] = self._active_site_work.get(site_id, 0) + 1
+
+    def _end_site_work(self, site_id: str | None) -> None:
+        if site_id:
+            with self._site_work_lock:
+                if site_id in self._active_site_work:
+                    remaining = self._active_site_work[site_id] - 1
+                    if remaining <= 0:
+                        self._active_site_work.pop(site_id, None)
+                    else:
+                        self._active_site_work[site_id] = remaining
+
+    def is_site_work_active(self, site_id: str | None) -> bool:
+        if not site_id:
+            return False
+        with self._site_work_lock:
+            return self._active_site_work.get(site_id, 0) > 0
+
+    def active_site_ids(self) -> set[str]:
+        with self._site_work_lock:
+            return {sid for sid, count in self._active_site_work.items() if count > 0}
 
     async def shutdown(self, grace_period_seconds: float | None = None) -> None:
         """Gracefully wait for active monitoring tasks, then cancel remaining captures cleanly."""
@@ -2026,15 +2054,25 @@ class ChangeMonitorService:
                     raise KeyError(f"Monitor target '{target_id}' not found.")
                 self.active_targets.add(target_id)
                 try:
-                    return await self._run_check_locked(
+                    rec = await self._run_check_locked(
                         target,
                         check_id=check_id,
                         started_at=started_at,
                         run_epoch=run_epoch,
                         force_visual_check=force_visual_check,
                     )
+                    logger.info(
+                        "run_check finished (target=%s, status=%s, duration=%.2fs, active_browsers=%d, rss_mb=%s)",
+                        target.url,
+                        rec.status,
+                        rec.duration_seconds,
+                        get_active_browser_sessions(),
+                        get_process_memory_mb(),
+                    )
+                    return rec
                 finally:
                     self.active_targets.discard(target_id)
+                    gc.collect()
         finally:
             self._unregister_active_task(active_task)
 
@@ -3077,7 +3115,7 @@ class ChangeMonitorService:
 
         def _compute_priority_next_run(priority: PagePriority) -> str:
             if defer_schedule:
-                return compute_next_run_iso(effective_interval)
+                return compute_next_run_iso(max(effective_interval, 300))
             if priority == "high":
                 return utc_now_iso()
             delay_seconds = 2 if priority == "medium" else min(effective_interval, 8)
@@ -3174,9 +3212,17 @@ class ChangeMonitorService:
                 self.storage.save_site_api_endpoints(site_id, endpoints)
 
         active_task = self._register_active_task()
+        self._begin_site_work(site_id)
         cancel_event = threading.Event()
         self._discovery_cancel_events[site_id] = cancel_event
         self._active_capture_events.add(cancel_event)
+        logger.info(
+            "Site discovery starting (site_id=%s, url=%s, max_pages=%d, rss_mb=%s)",
+            site_id,
+            site.base_url,
+            effective_max_pages,
+            get_process_memory_mb(),
+        )
         try:
             if self.is_shutting_down:
                 raise asyncio.CancelledError("Monitoring service is shutting down.")
@@ -3272,8 +3318,16 @@ class ChangeMonitorService:
             cancel_event.set()
             self._active_capture_events.discard(cancel_event)
             self._unregister_active_task(active_task)
+            self._end_site_work(site_id)
             if self._discovery_cancel_events.get(site_id) is cancel_event:
                 self._discovery_cancel_events.pop(site_id, None)
+            logger.info(
+                "Site discovery finished (site_id=%s, accessible=%d, active_browsers=%d, rss_mb=%s)",
+                site_id,
+                accessible_count,
+                get_active_browser_sessions(),
+                get_process_memory_mb(),
+            )
 
         status_obj = await asyncio.to_thread(self.storage.get_site_discovery_status, site_id)
         assert status_obj is not None
@@ -3761,7 +3815,16 @@ class ChangeMonitorService:
             self._unregister_active_task(active_task)
             return None
 
+        scan_site_id: str | None = scan.site_id
+        self._begin_site_work(scan_site_id)
         prev_scan: ScanRunRecord | None = None
+        logger.info(
+            "Site scan starting (scan_id=%s, url=%s, max_pages=%d, rss_mb=%s)",
+            scan_id,
+            scan.url,
+            scan.max_pages,
+            get_process_memory_mb(),
+        )
 
         def _scan_invalidated_sync() -> bool:
             return (
@@ -3815,6 +3878,10 @@ class ChangeMonitorService:
                 return site_obj, prev_obj
 
             site, prev_scan = await asyncio.to_thread(_init_scan_context)
+            if scan_site_id != site.site_id:
+                self._end_site_work(scan_site_id)
+                scan_site_id = site.site_id
+                self._begin_site_work(scan_site_id)
 
             await self.discover_site(
                 site.site_id,
@@ -3865,6 +3932,15 @@ class ChangeMonitorService:
             pages_to_scan, prev_scan_snap_by_url, early_failed = await asyncio.to_thread(_load_scan_pages_and_prev)
             if early_failed is not None or not pages_to_scan:
                 return early_failed
+
+            logger.info(
+                "Site scan discovery complete; starting page scans (scan_id=%s, site_id=%s, pages=%d, active_browsers=%d, rss_mb=%s)",
+                scan_id,
+                site.site_id,
+                len(pages_to_scan),
+                get_active_browser_sessions(),
+                get_process_memory_mb(),
+            )
 
             sem = self.get_check_semaphore()
             lock = asyncio.Lock()
@@ -4042,6 +4118,16 @@ class ChangeMonitorService:
                             unchanged_count=counts["unchanged"],
                             failed_count=counts["failed"],
                         )
+                        logger.info(
+                            "Site scan progress (scan_id=%s, scanned=%d/%d, url=%s, result=%s, active_browsers=%d, rss_mb=%s)",
+                            scan_id,
+                            counts["scanned"],
+                            len(pages_to_scan),
+                            page.url,
+                            res.result_status,
+                            get_active_browser_sessions(),
+                            get_process_memory_mb(),
+                        )
 
             await asyncio.gather(*(_scan_one(p) for p in pages_to_scan))
             if await _scan_invalidated():
@@ -4137,6 +4223,14 @@ class ChangeMonitorService:
             )
         finally:
             self._unregister_active_task(active_task)
+            self._end_site_work(scan_site_id)
+            logger.info(
+                "Site scan finished (scan_id=%s, site_id=%s, active_browsers=%d, rss_mb=%s)",
+                scan_id,
+                scan_site_id,
+                get_active_browser_sessions(),
+                get_process_memory_mb(),
+            )
 
 
 class MonitorScheduler:
@@ -4166,6 +4260,8 @@ class MonitorScheduler:
                 if t.target_id in self.service.active_targets:
                     continue
                 site_id, page_id = self.service.storage.get_site_page_for_target(t.target_id)
+                if self.service.is_site_work_active(site_id):
+                    continue
                 self.service.storage.enqueue_scan_job(
                     target_id=t.target_id,
                     url=t.url,
@@ -4183,6 +4279,7 @@ class MonitorScheduler:
             return self.service.storage.claim_next_due_queue_jobs(
                 limit=claim_limit,
                 now_iso=now_iso,
+                excluded_site_ids=self.service.active_site_ids(),
             )
 
         jobs = await asyncio.to_thread(_poll_and_claim)
@@ -4233,6 +4330,16 @@ class MonitorScheduler:
                     or target_exists is None
                 ):
                     await asyncio.to_thread(self.service.storage.complete_scan_job, job.job_id)
+                    return None
+                if self.service.is_site_work_active(job.site_id):
+                    await asyncio.to_thread(
+                        self.service.storage.fail_or_retry_scan_job,
+                        job.job_id,
+                        "Deferred while site scan/discovery is active.",
+                        retryable=True,
+                        retry_delay_seconds=15.0,
+                        consume_retry=False,
+                    )
                     return None
                 try:
                     rec = await self.service.run_check(job.target_id)

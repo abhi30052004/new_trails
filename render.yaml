@@ -19,7 +19,7 @@ services:
       - key: NEON_CONNECT_TIMEOUT
         value: "15"
       - key: MONITOR_POLL_INTERVAL_SECONDS
-        value: "3.0"
+        value: "10.0"
       - key: SCRAPER_HEADLESS
         value: "true"
       - key: SCRAPER_ALLOW_PRIVATE_URLS

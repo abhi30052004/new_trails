@@ -967,30 +967,63 @@ def analyze_visual_diff(
         raise ValueError("Could not decode baseline or current screenshot PNG.")
 
     aligned_a, aligned_b = _align_images(raw_a, raw_b)
+    del arr_a, arr_b, raw_a, raw_b
     gray_a = cv2.cvtColor(aligned_a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(aligned_b, cv2.COLOR_BGR2GRAY)
 
     h, w = gray_a.shape
-    win_size = min(7, h if h % 2 == 1 else h - 1, w if w % 2 == 1 else w - 1)
-    if win_size >= 3:
-        ssim_score, diff_map = structural_similarity(
-            gray_a,
-            gray_b,
-            full=True,
-            win_size=win_size,
-            data_range=255,
-        )
-        ssim_diff = np.clip((1.0 - diff_map) * 255.0, 0, 255).astype(np.uint8)
+    # Downsample very tall/large screenshots before float64 SSIM to avoid 400+ MiB memory spikes,
+    # while keeping pixel-diff masks and bounding boxes at full native resolution.
+    if h * w > 1_500_000:
+        scale = 0.5
+        sw = max(3, int(round(w * scale)))
+        sh = max(3, int(round(h * scale)))
+        s_gray_a = cv2.resize(gray_a, (sw, sh), interpolation=cv2.INTER_AREA)
+        s_gray_b = cv2.resize(gray_b, (sw, sh), interpolation=cv2.INTER_AREA)
+        win_size = min(7, sh if sh % 2 == 1 else sh - 1, sw if sw % 2 == 1 else sw - 1)
+        if win_size >= 3:
+            ssim_score, diff_map = structural_similarity(
+                s_gray_a,
+                s_gray_b,
+                full=True,
+                win_size=win_size,
+                data_range=255,
+            )
+            ssim_diff_small = np.clip((1.0 - diff_map) * 255.0, 0, 255).astype(np.uint8)
+            ssim_diff = cv2.resize(ssim_diff_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            del diff_map, ssim_diff_small
+        else:
+            abs_tmp = cv2.absdiff(s_gray_a, s_gray_b)
+            ssim_score = float(1.0 - np.mean(abs_tmp) / 255.0)
+            ssim_diff = cv2.resize(abs_tmp, (w, h), interpolation=cv2.INTER_LINEAR)
+            del abs_tmp
+        del s_gray_a, s_gray_b
     else:
-        abs_tmp = cv2.absdiff(gray_a, gray_b)
-        ssim_score = float(1.0 - np.mean(abs_tmp) / 255.0)
-        ssim_diff = abs_tmp
+        win_size = min(7, h if h % 2 == 1 else h - 1, w if w % 2 == 1 else w - 1)
+        if win_size >= 3:
+            ssim_score, diff_map = structural_similarity(
+                gray_a,
+                gray_b,
+                full=True,
+                win_size=win_size,
+                data_range=255,
+            )
+            ssim_diff = np.clip((1.0 - diff_map) * 255.0, 0, 255).astype(np.uint8)
+            del diff_map
+        else:
+            abs_tmp = cv2.absdiff(gray_a, gray_b)
+            ssim_score = float(1.0 - np.mean(abs_tmp) / 255.0)
+            ssim_diff = abs_tmp
 
     # Include per-channel BGR pixel difference alongside grayscale SSIM so isoluminant color shifts are detected.
     abs_diff_gray = cv2.absdiff(gray_a, gray_b)
+    del gray_a, gray_b
     abs_diff_bgr = cv2.absdiff(aligned_a, aligned_b)
+    del aligned_a
     max_channel_diff = np.max(abs_diff_bgr, axis=2)
+    del abs_diff_bgr
     combined_mask = ((ssim_diff > 28) | (abs_diff_gray > 18) | (max_channel_diff > 18)).astype(np.uint8) * 255
+    del ssim_diff, abs_diff_gray, max_channel_diff
     for rx, ry, rw, rh in ignore_regions or []:
         x1 = max(0, int(rx) - 2)
         y1 = max(0, int(ry) - 2)
@@ -1005,6 +1038,7 @@ def analyze_visual_diff(
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
     dilated = cv2.dilate(combined_mask, kernel, iterations=2)
     contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    del dilated
 
     visual_boxes: list[tuple[str, tuple[int, int, int, int]]] = []
     for el in visual_elements or []:
@@ -1097,20 +1131,13 @@ def confirm_persistent_changes(
 
     arr_base = np.frombuffer(baseline_png, dtype=np.uint8)
     arr_conf = np.frombuffer(confirm_png, dtype=np.uint8)
-    img_base = cv2.imdecode(arr_base, cv2.IMREAD_GRAYSCALE)
-    img_conf = cv2.imdecode(arr_conf, cv2.IMREAD_GRAYSCALE)
+    raw_base_bgr = cv2.imdecode(arr_base, cv2.IMREAD_COLOR)
+    raw_conf_bgr = cv2.imdecode(arr_conf, cv2.IMREAD_COLOR)
 
     confirmed_regions: list[ChangedRegion] = []
-    if img_base is not None and img_conf is not None:
-        raw_base_bgr = cv2.imdecode(arr_base, cv2.IMREAD_COLOR)
-        raw_conf_bgr = cv2.imdecode(arr_conf, cv2.IMREAD_COLOR)
-        if raw_base_bgr is not None and raw_conf_bgr is not None:
-            base_bgr, conf_bgr = _align_images(raw_base_bgr, raw_conf_bgr)
-        else:
-            base_bgr, conf_bgr = _align_images(
-                cv2.cvtColor(img_base, cv2.COLOR_GRAY2BGR),
-                cv2.cvtColor(img_conf, cv2.COLOR_GRAY2BGR),
-            )
+    if raw_base_bgr is not None and raw_conf_bgr is not None:
+        base_bgr, conf_bgr = _align_images(raw_base_bgr, raw_conf_bgr)
+        del raw_base_bgr, raw_conf_bgr
         for region in initial_regions:
             x2 = min(base_bgr.shape[1], region.x + region.width)
             y2 = min(base_bgr.shape[0], region.y + region.height)
